@@ -63,24 +63,1060 @@ unités à 60 s (N1 CamtrackPro enfin possible, borne §5 levée par A4), rappor
 """
 import logging
 import os
+import queue
+import threading
 import time
+from contextvars import ContextVar   # M1 — bilan par appel, aucun état partagé
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import IntegrityError, OperationalError
 
-from .config import (normaliser_ident, now_local,
+from .concurrence import (BudgetDepasse, PasseCourante, Possession,
+                          VerrouOccupe, activer_passe, chrono, classer_erreur,
+                          ETAPES, commit_autorise, compter, cumul_publie,
+                          cycles_par_source, enregistrer_passe,
+                          enregistrer_progression, etat_famille, fermer_cycle,
+                          forcer_famille, metriques_publiees, ouvrir_cycle,
+                          passe_courante, passe_de, passes_en_cours,
+                          progression, publier_metriques, restant_budget,
+                          retirer_passe, verifier_etape, verrou_de,
+                          # M1 — traces de collecte : liste blanche, texte
+                          # assaini, mesure « depuis » (jamais None).
+                          champs_publiables, mesurer_depuis, texte_trace_sur)
+from .config import (TZ, normaliser_ident, now_local,
                      plaque_depuis_libelle_portail)
 from .database import SessionLocal
-from .engine import (creer_conducteur_auto, creer_vehicule_auto,
-                     ingest_event, verifier_alertes_conduite)
+from .engine import (cle_idempotence_evenement, creer_conducteur_auto,
+                     creer_vehicule_auto, ingest_event, verifier_alertes_conduite)
 from .geozones import charger_zones, en_geozone
-from .models import EvenementGPS, SourceEvenement, Vehicule
-from .api_mzonex import (ApiMZoneX, point_depuis_evenement_api,
+from .models import (CollecteCheckpoint, EvenementGPS, SourceEvenement,
+                      TypeEvenement, Vehicule)
+from .api_mzonex import (FENETRE_MAX_S, TRANCHE_S, ApiMZoneX,
+                         depuis_utc, point_depuis_evenement_api,
                          trajet_depuis_api)
 from .api_wialon import (ApiWialon, jeton_configure,
                          point_depuis_position_wialon)
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+
 log = logging.getLogger("lss.scraper")
+
+_COLLECTE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lss-collector")
+
+# ════════════════════════════════════════════════════════════════════════════
+# M1 (22/09/2026) — TRACES DE COLLECTE : HORS DU FIL DE COLLECTE
+# ════════════════════════════════════════════════════════════════════════════
+# Une trace ne doit JAMAIS faire attendre la collecte. Or écrire une ligne
+# d'audit, c'est prendre le verrou d'écriture SQLite (busy_timeout 30 s). Donc :
+# mise en file O(1) sur le fil de collecte, écriture par UN fil dédié, file
+# BORNÉE, pertes COMPTÉES, exceptions JAMAIS propagées.
+# AUCUN commutateur d'exécution : les réglages ci-dessous sont des CONSTANTES.
+COLLECTE_TRACES_FILE_MAX = 256
+# RÉTENTION DÉCLARÉE, NON APPLIQUÉE : aucune purge dans ce commit (une purge est
+# une SUPPRESSION : hors périmètre M1). Aucune migration, aucune table.
+COLLECTE_TRACES_RETENTION_JOURS = 30
+# Bilan de la source EN COURS (origine RÉELLE de lecture, volume lu à l'écran).
+# Transmis au collecteur par CONTEXTE et non par un argument nommé : chaque
+# appel a le sien, aucun fil ne voit celui d'un autre, et les appelants
+# existants (doublures de test comprises) gardent leur signature.
+_BILAN_SOURCE: ContextVar[dict | None] = ContextVar("lss_bilan_source",
+                                                    default=None)
+COLLECTE_SYNTHESE_RETENTION_JOURS = 90
+_TRACES_FILE: "queue.Queue" = queue.Queue(maxsize=COLLECTE_TRACES_FILE_MAX)
+_TRACES_LOCK = threading.Lock()
+_TRACES_WORKER: dict = {"demarre": False}
+_TRACES_PERTES = 0
+
+# ── MOTEUR D'AUDIT DÉDIÉ (M1) ──────────────────────────────────────────────
+# L'écrivain de traces a SON moteur : ses commits ne se confondent jamais avec
+# ceux de la collecte (le contrôle de sérialisation par lots compte les commits
+# du moteur applicatif) et il ne consomme aucune connexion de son pool. Le
+# verrou d'écriture SQLite, lui, reste sérialisé (busy_timeout du moteur).
+_ENGINE_TRACES = None
+_SESSIONMAKER_TRACES = None
+_ENGINE_TRACES_LOCK = threading.Lock()
+
+
+def _session_traces():
+    """Session d'audit sur SON moteur — créé à la PREMIÈRE écriture (jamais à
+    l'import : aucune connexion n'est ouverte si rien n'est écrit). Les
+    réglages de connexion SQLite sont ceux du produit (WAL persistant,
+    `busy_timeout` 30 s, `synchronous=NORMAL`)."""
+    global _ENGINE_TRACES, _SESSIONMAKER_TRACES
+    with _ENGINE_TRACES_LOCK:
+        if _ENGINE_TRACES is None:
+            from .config import DATABASE_URL
+            from .database import EST_SQLITE, connect_args
+            _ENGINE_TRACES = create_engine(DATABASE_URL,
+                                           connect_args=connect_args,
+                                           pool_size=1, max_overflow=0,
+                                           pool_pre_ping=True)
+            if EST_SQLITE:
+                @event.listens_for(_ENGINE_TRACES, "connect")
+                def _pragmas_audit(dbapi_connection, connection_record):
+                    curseur = dbapi_connection.cursor()
+                    curseur.execute("PRAGMA busy_timeout=30000")
+                    curseur.execute("PRAGMA synchronous=NORMAL")
+                    curseur.close()
+            _SESSIONMAKER_TRACES = sessionmaker(bind=_ENGINE_TRACES,
+                                                autoflush=False,
+                                                expire_on_commit=False)
+    return _SESSIONMAKER_TRACES()
+
+
+def _ecrire_trace(action: str, details: dict) -> None:
+    """Écriture EFFECTIVE — appelée par le fil dédié, jamais par la collecte.
+
+    Les détails sont DÉJÀ passés par la liste blanche (`champs_publiables`).
+    UNE insertion sur le moteur d'audit DÉDIÉ : jamais d'UPDATE d'un audit
+    existant, jamais de lecture, jamais de connexion prise à la collecte.
+    """
+    from .models import AuditLog
+    db = _session_traces()
+    try:
+        db.add(AuditLog(username="collecte-trace", action=action,
+                        entite="source", entite_id=details.get("source"),
+                        details=details))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _worker_traces() -> None:
+    """Consomme la file HORS du chemin de collecte. Ne s'arrête JAMAIS sur une
+    erreur d'écriture : une panne d'audit n'est pas une panne de collecte."""
+    while True:
+        action, details = _TRACES_FILE.get()
+        try:
+            _ecrire_trace(action, details)
+        except Exception as exc:
+            log.warning("Trace de collecte non écrite (%s) — sans effet sur la "
+                        "collecte", texte_trace_sur(exc, 120))
+        finally:
+            _TRACES_FILE.task_done()
+
+
+def demarrer_worker_traces() -> bool:
+    """Démarre l'écrivain de traces UNE SEULE FOIS (1 fil démon, idempotent)."""
+    with _TRACES_LOCK:
+        if _TRACES_WORKER["demarre"]:
+            return False
+        _TRACES_WORKER["demarre"] = True
+    threading.Thread(target=_worker_traces, name="lss-traces",
+                     daemon=True).start()
+    return True
+
+
+def _tracer(action: str, details: dict) -> None:
+    """Trace NON BLOQUANTE. Ne lève JAMAIS.
+
+    · file bornée + `put_nowait` : aucune attente, jamais ;
+    · file pleine → trace PERDUE et COMPTÉE (`traces_perdues`), pas subie ;
+    · liste blanche appliquée ICI (calcul pur, sans I/O) pour qu'aucun brut de
+      portail ne puisse même entrer en file.
+    """
+    global _TRACES_PERTES
+    try:
+        publie = champs_publiables(details)
+        if not _TRACES_WORKER["demarre"]:
+            demarrer_worker_traces()
+        _TRACES_FILE.put_nowait((action, publie))
+    except queue.Full:
+        with _TRACES_LOCK:
+            _TRACES_PERTES += 1
+            perdues = _TRACES_PERTES
+        if perdues == 1 or perdues % 100 == 0:
+            log.warning("Traces de collecte : file pleine — %d trace(s) "
+                        "perdue(s) (aucun effet sur la collecte)", perdues)
+    except Exception:
+        pass            # jamais d'exception de trace dans la collecte
+
+
+def traces_perdues() -> int:
+    with _TRACES_LOCK:
+        return int(_TRACES_PERTES)
+
+
+def traces_info() -> dict:
+    """M1 — état des traces, publié par `etat_collecte_memoire()`, donc par
+    `/api/sante` sous `etat_collecteur.collecte_traces` (aucune modification de
+    `main.py` : `etat_collecteur` publie déjà l'état entier). Rétention
+    DÉCLARÉE : aucune purge n'est exécutée par ce commit."""
+    return {"file_max": _TRACES_FILE.maxsize,
+            "en_file": _TRACES_FILE.qsize(),
+            "perdues": traces_perdues(),
+            "retention_cycles_jours": COLLECTE_TRACES_RETENTION_JOURS,
+            "retention_syntheses_jours": COLLECTE_SYNTHESE_RETENTION_JOURS,
+            "purge_active": False}
+
+
+def vider_traces(silence_s: float = 5.0) -> int:
+    """Attend la vidange de la file — TESTS et arrêt propre SEULEMENT (jamais
+    appelée par la collecte). Bornée par `silence_s`."""
+    limite = time.monotonic() + float(silence_s)
+    while not _TRACES_FILE.empty() and time.monotonic() < limite:
+        time.sleep(0.02)
+    return _TRACES_FILE.qsize()
+
+
+# ---------------------------------------------------------------- émetteurs M1
+def _tracer_lancement(source: str, passe: PasseCourante, *, jours=None) -> None:
+    """« CETTE SOURCE A ÉTÉ LANCÉE » — appelée AVANT le premier appel réseau.
+    Ne lève jamais : une trace ne commande jamais la collecte."""
+    try:
+        instant = now_local().isoformat()
+        passe.metriques.marquer_demarrage(instant)
+        if source not in passe.sources_lancees:
+            passe.sources_lancees.append(source)
+        log.info("Collecte %s : DÉMARRAGE (passe %s, budget %.0fs, jours=%s)",
+                 source, passe.source, passe.budget_s,
+                 [str(j) for j in (jours or [])] or "-")
+        _tracer("collecte.source_lancee", {
+            "source": source, "source_reelle": source, "passe": passe.source,
+            "lancee": True, "source_demarree": True, "debut_le": instant,
+            "budget_s": passe.budget_s,
+            "jours": [str(j) for j in (jours or [])]})
+    except Exception:
+        log.warning("Trace de lancement non émise (%s) — sans effet sur la "
+                    "collecte", source, exc_info=False)
+
+
+def _tracer_non_demarree(source: str, raison: str, *, phase=None, motif=None,
+                         jours=None, passe_nom=None) -> None:
+    """« CETTE SOURCE N'A PAS DÉMARRÉ », avec la raison RÉELLE.
+
+    Cas mesuré le 22/09 : CamtrackPro jamais atteint, et rien ne le disait. La
+    raison appartient à une énumération fermée ; `phase` et `motif` proviennent
+    de l'échéance RÉELLE quand il y en a une — jamais inventés. Ne lève jamais.
+    """
+    try:
+        passe = passe_courante()
+        if passe is not None:
+            passe.metriques.marquer_non_demarree(raison)
+        log.warning("Collecte %s : source NON DÉMARRÉE (raison « %s », phase "
+                    "« %s »)", source, raison, phase or "inconnue")
+        _tracer("collecte.source_non_demarree", {
+            "source": source, "source_reelle": source,
+            "passe": passe_nom or (passe.source if passe is not None else None),
+            "lancee": False, "source_demarree": False,
+            "non_demarree_raison": raison, "phase": phase,
+            "raison_annulation": motif,
+            "jours": [str(j) for j in (jours or [])]})
+    except Exception:
+        log.warning("Trace de non-démarrage non émise (%s) — sans effet", source,
+                    exc_info=False)
+
+
+def _tracer_source_resultat(nom: str, *, passe_nom: str, jours, stats=None,
+                            origine=None, duree_lecture_s=None,
+                            duree_ecriture_s=None, issue: str = "TERMINE",
+                            erreur=None, sources_passe=None,
+                            confirme: bool = False) -> None:
+    """« VOICI CE QUE CETTE SOURCE A PRODUIT » — RÈGLE D'HONNÊTETÉ :
+
+      · les compteurs publiés viennent EXCLUSIVEMENT du retour NORMAL de
+        `reconcilier_trajets_valides` (donc APRÈS ses commits internes) et sont
+        marqués `confirme_apres_commit: true` ;
+      · sur exception (rollback, échéance), AUCUN compteur n'est publié ;
+      · AUCUN motif de rejet n'est publié par M1 (reporté au commit 5, où il
+        viendra d'un résultat confirmé après commit) ;
+      · `couvre_sources` décrit la PASSE (contexte) ; `metriques_attribuables_a`
+        ne désigne QUE cette source : les temps de phase de la passe vivent dans
+        `collecte.passe_synthese`, jamais ici.
+    Ne lève jamais : une trace ne commande jamais la collecte.
+    """
+    try:
+        details = {
+            "source": nom, "source_reelle": nom, "passe": passe_nom,
+            "couvre_sources": list(sources_passe or [nom]),
+            "compteurs_partages": False,
+            "metriques_attribuables_a": [nom],
+            "origine_lecture": origine,
+            "jours": [str(j) for j in (jours or [])],
+            "issue": issue, "raison_annulation": erreur,
+            "duree_lecture_s": duree_lecture_s,
+            "duree_ecriture_s": duree_ecriture_s}
+        if confirme and stats:
+            details.update({
+                "recus": int(stats.get("recus") or 0),
+                "ecrits": (int(stats.get("crees") or 0)
+                           + int(stats.get("remplaces") or 0)
+                           + int(stats.get("maj") or 0)),
+                "ignores": int(stats.get("ignores") or 0),
+                "confirme_apres_commit": True})
+        _tracer("collecte.source_resultat", details)
+    except Exception:
+        log.warning("Trace de résultat non émise (%s) — sans effet", nom,
+                    exc_info=False)
+
+
+def _tracer_passe_synthese(passe: PasseCourante, d: dict) -> None:
+    """« OÙ EST PASSÉ LE TEMPS DE CETTE PASSE » — UNE ligne par passe.
+
+    Si la passe couvre PLUSIEURS sources, ses métriques sont DÉCLARÉES
+    PARTAGÉES : aucune lecture ne peut les attribuer à une source seule (aucune
+    répartition estimée, aucun total inventé). Ne lève jamais.
+    """
+    try:
+        couvre = list(passe.sources_lancees or
+                      ([passe.source] if passe.source else []))
+        partage = len(couvre) > 1
+        _tracer("collecte.passe_synthese", {
+            "source": passe.source, "passe": passe.source,
+            "source_reelle": None if partage else (couvre[0] if couvre
+                                                   else None),
+            "couvre_sources": couvre, "compteurs_partages": partage,
+            "metriques_attribuables_a": None if partage else couvre,
+            "issue": d.get("issue"), "phase": d.get("phase"),
+            "etape_bloquante": d.get("etape_bloquante"),
+            "raison_annulation": d.get("raison_annulation"),
+            "source_demarree": bool(d.get("source_demarree")),
+            "non_demarree_raison": d.get("non_demarree_raison"),
+            "debut_le": d.get("debut_le"), "fin_le": d.get("fin_le"),
+            "demarrage_le": d.get("demarrage_le"),
+            "total_s": d.get("total_s"), "budget_s": d.get("budget_s"),
+            "attente_http_s": d.get("attente_http_s"),
+            "pagination_s": d.get("pagination_s"),
+            "vehicule_s": d.get("vehicule_s"),
+            "parsing_s": d.get("parsing_s"), "ecran_s": d.get("ecran_s"),
+            "ecriture_s": d.get("ecriture_s"),
+            "attente_sqlite_s": d.get("attente_sqlite_s"),
+            "nb_pages": d.get("nb_pages"),
+            "nb_lignes_lues": d.get("nb_lignes_lues"),
+            "nb_ecran_vehicules": d.get("nb_ecran_vehicules"),
+            "nb_commits": d.get("nb_commits"),
+            "commits_apres_echeance": d.get("commits_apres_echeance"),
+            "traces_perdues": traces_perdues()})
+    except Exception:
+        log.warning("Trace de synthèse de passe non émise (%s) — sans effet",
+                    getattr(passe, "source", "?"), exc_info=False)
+
+
+# ---- synthèse périodique : 1 écriture par période CLOSE, jamais par passe ----
+_SYNTHESE_ETAT: dict = {}
+_SYNTHESE_MUTEX = threading.Lock()
+_CHAMPS_CUMUL = ("nb_pages", "nb_lignes_lues", "nb_ecran_vehicules",
+                 "nb_commits", "commits_apres_echeance")
+
+
+def _resume_issues(compte: dict) -> str:
+    """Résumé PUBLIABLE d'un compteur d'issues : une CHAÎNE bornée.
+
+    La liste blanche REFUSE toute valeur `dict` (aucun `details` libre ne
+    peut entrer dans le journal) : publier `dict(issues)` revenait donc à
+    ne rien publier du tout. Les clés sont des issues produites par le code.
+    """
+    try:
+        return texte_trace_sur(", ".join(
+            f"{nom}={int(nb)}" for nom, nb in sorted((compte or {}).items())
+        ), 120) or ""
+    except Exception:
+        return ""
+
+
+def _synthese_periodique(source: str, d: dict) -> None:
+    """Accumule la passe dans la période en cours et ÉMET la période CLOSE.
+
+    Aucune lecture de la base, aucun upsert, aucune migration : la bascule se
+    fait en mémoire, une seule insertion par période (≈ 24/h et par source,
+    plus une journalière). L'heure EN COURS reste visible en direct dans
+    `/api/sante` via `metriques_par_source`.
+    """
+    instant = now_local()
+    heure = instant.strftime("%Y-%m-%dT%H")
+    jour = instant.strftime("%Y-%m-%d")
+    with _SYNTHESE_MUTEX:
+        etat = _SYNTHESE_ETAT.setdefault(source, {
+            "heure": heure, "jour": jour, "cumul": {}, "issues": {},
+            "passes": 0, "somme_total_s": 0.0, "max_total_s": 0.0})
+        if heure != etat["heure"]:
+            _tracer("collecte.synthese_heure", {
+                "source": source, "heure": etat["heure"], "jour": etat["jour"],
+                "passes": etat["passes"],
+                "somme_total_s": round(etat["somme_total_s"], 3),
+                "max_total_s": etat["max_total_s"],
+                "issues": _resume_issues(etat["issues"]),
+                **{c: etat["cumul"].get(c) for c in _CHAMPS_CUMUL},
+                "traces_perdues": traces_perdues()})
+            etat.update({"heure": heure, "cumul": {}, "issues": {}, "passes": 0,
+                         "somme_total_s": 0.0, "max_total_s": 0.0})
+        if jour != etat["jour"]:
+            _tracer("collecte.synthese_jour", {
+                "source": source, "jour": etat["jour"],
+                "passes": etat["passes"],
+                "somme_total_s": round(etat["somme_total_s"], 3),
+                "max_total_s": etat["max_total_s"],
+                "issues": _resume_issues(etat["issues"]),
+                "traces_perdues": traces_perdues()})
+            etat["jour"] = jour
+        for champ in _CHAMPS_CUMUL:
+            etat["cumul"][champ] = (int(etat["cumul"].get(champ, 0))
+                                    + int(d.get(champ) or 0))
+        issue = str(d.get("issue") or "?")
+        etat["issues"][issue] = int(etat["issues"].get(issue, 0)) + 1
+        etat["passes"] += 1
+        etat["somme_total_s"] += float(d.get("total_s") or 0.0)
+        etat["max_total_s"] = max(etat["max_total_s"],
+                                  float(d.get("total_s") or 0.0))
+
+
+# ==============================================================================
+# SÉPARATION STRICTE DES VERROUS : NIVEAU 1 (GPS LIVE) vs NIVEAU 2 (TRAITEMENT)
+# L'ingestion temps réel N1 ne doit JAMAIS être bloquée par un calcul / réconciliation N2.
+# ==============================================================================
+
+# ══════════════════════════════════════════════════════════════════════════
+# v1.54 (21/09/2026) — VERROUS À JETON DE POSSESSION, UN PAR SOURCE.
+#
+# Avant : UN verrou global réassignable. Une passe périmée continuait de tenir
+# « son » objet et, à sa sortie, libérait le verrou de la passe SUIVANTE
+# (défaut reproduit le 21/09 : exclusion mutuelle perdue, deux écritures en
+# même temps). Désormais : `concurrence.VerrouPossede` par ressource —
+# l'acquisition rend un JETON, la libération le vérifie, l'expiration est
+# explicite et nominative.
+#
+# MZONEX (temps réel), CAMTRACKPRO et MZONEX_RELECTURE ont chacun LEUR verrou :
+# la relecture historique (7 jours) ne peut plus affamer le temps réel.
+# ══════════════════════════════════════════════════════════════════════════
+LOCK_N1_TIMEOUT_S = float(os.getenv("COLLECTE_N1_LOCK_TIMEOUT_S", "30.0"))
+LOCK_N2_TIMEOUT_S = float(os.getenv("TRAITEMENT_N2_LOCK_TIMEOUT_S", "120.0"))
+
+
+class _VerrouCompatN1:
+    """Rétrocompatibilité de LECTURE : `VERROU_COLLECTE_N1.locked()` répond
+    « au moins un verrou de la famille est détenu ». Aucune acquisition ne
+    passe par cet objet (elles passent toutes par un jeton)."""
+
+    def locked(self) -> bool:
+        return etat_famille(n2=False)["occupe"]
+
+
+VERROU_COLLECTE_N1 = _VerrouCompatN1()
+VERROU_TRAITEMENT_N2 = _VerrouCompatN1()
+COLLECTE_LOCK = VERROU_COLLECTE_N1
+LOCK_TIMEOUT_S = LOCK_N1_TIMEOUT_S
+
+_ETAT_COLLECTE_LOCK = threading.Lock()
+_ETAT_COLLECTE = {
+    "orchestrateur": "ASYNCIO",
+    "pid": os.getpid(),
+    "dernier_cycle_debut": None,
+    "dernier_cycle_fin": None,
+    "derniere_erreur": None,
+    "sources": {},
+}
+
+
+def forcer_deverrouillage_n1(raison: str = "manuel") -> bool:
+    """Expire EXPLICITEMENT les verrous N1 (jeton invalidé — jamais remplacé en
+    silence). Utilisé au démarrage et par l'API de secours."""
+    touche = forcer_famille(n2=False, raison=raison)
+    if touche:
+        log.warning("Verrous N1 expirés de force (raison: %s)", raison)
+    return touche
+
+
+def forcer_deverrouillage_n2(raison: str = "manuel") -> bool:
+    """Expire EXPLICITEMENT les verrous N2 (recalculs / réconciliation)."""
+    touche = forcer_famille(n2=True, raison=raison)
+    if touche:
+        log.warning("Verrous N2 expirés de force (raison: %s)", raison)
+    return touche
+
+
+def forcer_deverrouillage_collecte(raison: str = "manuel") -> bool:
+    """Force la libération immédiate des verrous N1 et N2."""
+    b1 = forcer_deverrouillage_n1(raison=raison)
+    b2 = forcer_deverrouillage_n2(raison=raison)
+    return b1 or b2
+
+
+def _acquerir_verrou_n1(source: str, duree_s: float | None = None) -> Possession | None:
+    """Acquiert le verrou DE CETTE SOURCE. Renvoie le JETON de possession
+    (à conserver pour libérer) ou None si la ressource est déjà détenue.
+
+    Aucune acquisition ne peut écraser la possession d'une autre tâche : si la
+    possession est expirée, `VerrouPossede` la déclare EXPIRÉE (journal
+    nominatif + compteur) et délivre un jeton d'une génération supérieure — le
+    jeton de la tâche sortante ne pourra plus rien libérer.
+    """
+    duree = float(duree_s if duree_s is not None
+                  else max(LOCK_N1_TIMEOUT_S, ATTENTE_SORTIE_PASSE_S + 10))
+    return verrou_de(source, duree_defaut_s=duree).acquerir(source, duree_s=duree)
+
+
+def _liberer_verrou_n1(possession: Possession | None) -> bool:
+    """Libère le verrou N1 **de la possession fournie** — un jeton étranger est
+    refusé (jamais la libération du verrou d'une autre tâche). À appeler dans un
+    `finally`."""
+    if possession is None:
+        return False
+    return verrou_de(possession.ressource).liberer(possession)
+
+
+def _acquerir_verrou_n2(source: str, duree_s: float | None = None) -> Possession | None:
+    """Acquiert le verrou N2 de cette source (mêmes garanties que N1)."""
+    ressource = source if source.startswith("N2_") else f"N2_{source}"
+    duree = float(duree_s if duree_s is not None else LOCK_N2_TIMEOUT_S)
+    return verrou_de(ressource, duree_defaut_s=duree).acquerir(ressource, duree_s=duree)
+
+
+def _liberer_verrou_n2(possession: Possession | None) -> bool:
+    """Libère le verrou N2 **de la possession fournie** (jeton vérifié)."""
+    if possession is None:
+        return False
+    return verrou_de(possession.ressource).liberer(possession)
+
+
+# Alias de compatibilité
+# v1.54 — les alias `_acquerir_verrou_collecte` / `_liberer_verrou_collecte`
+# ont été SUPPRIMÉS : leur appel sans jeton (héritage d'avant le correctif)
+# libérait un verrou sans preuve de propriété, exactement le défaut corrigé.
+
+
+# ═══════════ v1.50 — VERROUS SQLITE : CAUSE LOCALE, PAS PANNE PORTAIL ═══════
+# Constat du 18/09/2026 (/api/sante) : « MZONEX » annoncée EN PANNE alors que
+# le portail répondait — la seule erreur était notre « database is locked ».
+# Deux réglages rendent ce diagnostic impossible à confondre désormais.
+LOT_INSERTION = int(os.getenv("COLLECTE_LOT_INSERTION", "250"))
+# v1.50 — SOUFFLE ENTRE LES LOTS : SQLite n'a qu'UN écrivain à la fois et le
+# nôtre reprenait le verrou aussitôt (mesuré : verrou détenu 94 % du temps,
+# plages continues de 3,8 s). Ce court relâchement laisse passer les écritures
+# que le reste de la plateforme attend (validations, PATCH, audits) : quelques
+# millisecondes contre un ordre de grandeur de réactivité en moins pour elles.
+SOUFFLE_INTER_LOTS_S = float(os.getenv("COLLECTE_SOUFFLE_S", "0.01"))
+COMMIT_ESSAIS = int(os.getenv("COLLECTE_COMMIT_ESSAIS", "4"))
+# v1.54 — au-delà de ce coût, la durée d'un commit est de l'ATTENTE du verrou
+# d'écriture de SQLite (un autre écrivain tenait la base), pas du travail à
+# nous : c'est cette part qui alimente `attente_sqlite_s` (distincte du temps
+# passé chez le portail). Mesuré en local : commit normal < 30 ms.
+SQLITE_COMMIT_BASE_S = float(os.getenv("COLLECTE_COMMIT_BASE_S", "0.1"))
+ATTENTE_SORTIE_PASSE_S = float(os.getenv("COLLECTE_ATTENTE_SORTIE_S", "60"))
+RELECTURE_N1_MAX_POINTS = int(os.getenv("RELECTURE_N1_MAX_POINTS", "4000"))
+RELECTURE_N1_TIMEOUT_S = float(os.getenv("RELECTURE_N1_TIMEOUT_S", "180"))
+
+MOTIFS_ERREUR_LOCALE = (
+    "database is locked", "database table is locked", "sqlite_busy",
+    "budget de collecte",
+    "disk i/o error", "no space left", "readonly database", "read-only database",
+    "attempt to write a readonly", "unable to open database",
+)
+
+
+def _erreur_locale(exc: Exception) -> bool:
+    """Vrai si l'échec vient de NOTRE infrastructure (base verrouillée, disque,
+    droits) et non du portail."""
+    texte = f"{type(exc).__name__}: {exc}".lower()
+    return any(motif in texte for motif in MOTIFS_ERREUR_LOCALE)
+
+
+class DepassementBudgetCollecte(BudgetDepasse):
+    """v1.50 — la passe a dépassé le budget de temps imparti par NOTRE
+    planificateur : cause locale (notre orchestration), jamais une panne du
+    portail. Avant, ce cas était rangé du côté « source en panne ».
+
+    v1.54 : la classe conserve sa signature d'origine (« message » en premier
+    argument) mais hérite de `concurrence.BudgetDepasse`, qui porte l'ÉTAPE
+    consommatrice du temps — c'est elle qui permet au statut de distinguer
+    « portail lent » de « attente SQLite » au lieu de tout ranger en « local ».
+    """
+
+    def __init__(self, message: str = "Budget de collecte dépassé",
+                 etape: str = "inconnue", ecoule_s: float = 0.0,
+                 budget_s: float = 0.0, source: str | None = None) -> None:
+        super().__init__(etape=etape, ecoule_s=ecoule_s, budget_s=budget_s,
+                         source=source)
+        self.message_compat = message
+
+
+def categorie_erreur(exc: Exception) -> str:
+    """« locale » (base/disque — notre problème) ou « portail » (auth, HTTP,
+    réseau — le leur). Sans cette distinction, un verrou SQLite s'affichait
+    comme une panne de la source : le 18/09/2026 l'écran et /api/sante
+    annonçaient « MZONEX en panne » alors que MZoneX répondait."""
+    if isinstance(exc, BudgetDepasse):
+        # Compatibilité v1.50 : au niveau « locale / portail » ce dépassement
+        # reste rangé du côté de NOTRE planificateur (il a déclenché l'arrêt).
+        # La distinction fine (portail lent / attente SQLite / verrou) est
+        # portée par `concurrence.classer_erreur()` et publiée par /api/sante.
+        return "locale"
+    return "locale" if _erreur_locale(exc) else "portail"
+
+
+def _etat_collecte_debut(source: str):
+    """Début de cycle — PAR SOURCE (R18).
+
+    Les clés globales `dernier_cycle_debut`/`_fin` restent publiées pour la
+    compatibilité de lecture, mais elles ne servent plus à juger une inversion :
+    chaque source a SON cycle (`concurrence.cycles_par_source`).
+    """
+    instant = now_local().isoformat()
+    ouvrir_cycle(source, instant)
+    with _ETAT_COLLECTE_LOCK:
+        _ETAT_COLLECTE["dernier_cycle_debut"] = instant
+        _ETAT_COLLECTE["sources"].setdefault(source, {})["dernier_debut"] = instant
+
+
+def _etat_collecte_fin(source: str, nombre: int):
+    """Fin de cycle RÉUSSIE — efface l'erreur de CETTE source (R15).
+
+    L'erreur n'est pas perdue : elle passe dans l'historique
+    (`derniere_erreur_historique`), la dernière réussite et la dernière passe
+    réussie restent visibles. Avant le 21/09, une erreur N2 restait affichée
+    indéfiniment parce que la passe N2 n'appelait jamais cette fonction.
+    """
+    instant = now_local().isoformat()
+    fermer_cycle(source, instant, "TERMINE")
+    with _ETAT_COLLECTE_LOCK:
+        _ETAT_COLLECTE["dernier_cycle_fin"] = instant
+        etat = _ETAT_COLLECTE["sources"].setdefault(source, {})
+        if etat.get("derniere_erreur"):
+            etat["derniere_erreur_historique"] = {
+                "erreur": etat.get("derniere_erreur"),
+                "classe": etat.get("derniere_erreur_classe"),
+                "etape": etat.get("derniere_erreur_etape"),
+                "vue_le": etat.get("derniere_erreur_le")}
+        etat.update({"derniere_reussite": instant, "dernier_nombre": nombre,
+                     "derniere_erreur": None, "derniere_erreur_categorie": None,
+                     "derniere_erreur_classe": None, "derniere_erreur_etape": None})
+
+
+def _etat_collecte_erreur(source: str, exc: Exception):
+    """R14 — consigne la PHASE réelle, le MOTIF d'annulation et l'ISSUE dans des
+    champs distincts, sans jamais écraser une phase connue par un motif."""
+    """Enregistre l'échec AVEC sa classe fine (v1.54) : c'est cette classe qui
+    alimente le statut de santé. `categorie` reste la valeur historique
+    (« locale » / « portail ») pour ne rien casser des contrats existants."""
+    classe = classer_erreur(exc)
+    with _ETAT_COLLECTE_LOCK:
+        erreur = f"{type(exc).__name__}: {exc}"
+        _ETAT_COLLECTE["derniere_erreur"] = erreur
+        etat = _ETAT_COLLECTE["sources"].setdefault(source, {})
+        etat.update(
+            {"derniere_erreur": erreur,
+             "derniere_erreur_le": now_local().isoformat(),
+             "derniere_erreur_categorie": categorie_erreur(exc),
+             "derniere_erreur_classe": classe["classe"],
+             "derniere_erreur_etape": classe.get("etape"),
+             "derniere_erreur_phase": (getattr(exc, "etape", None)
+                                       if getattr(exc, "etape", None) in ETAPES
+                                       else etat.get("derniere_erreur_phase")),
+             "derniere_erreur_raison": getattr(exc, "raison_annulation", None),
+             "derniere_erreur_issue": getattr(exc, "issue", None)})
+
+
+def _sources_en_erreur() -> set:
+    """Sources ayant une erreur ACTIVE (pour distinguer une réussite réelle
+    d'une passe qui a échoué en chemin)."""
+    with _ETAT_COLLECTE_LOCK:
+        return {nom for nom, etat in _ETAT_COLLECTE["sources"].items()
+                if isinstance(etat, dict) and etat.get("derniere_erreur")}
+
+
+def _noter_verrou_refuse(source: str) -> None:
+    """Une passe N1 n'a pas pu démarrer : la ressource est détenue par une
+    autre tâche. Événement INFORMATIF (distingué d'une panne) et compté."""
+    with _ETAT_COLLECTE_LOCK:
+        _ETAT_COLLECTE["sources"].setdefault(source, {}).update(
+            {"dernier_verrou_refuse": now_local().isoformat()})
+        refus = _ETAT_COLLECTE.setdefault("verrous_refuses", {})
+        refus[source] = int(refus.get(source, 0)) + 1
+
+
+def etat_metriques_par_source() -> dict[str, dict]:
+    """R2/R6/R9 — l'état COMPLET d'une source, en cinq blocs SÉPARÉS.
+
+    Ne jamais mélanger la passe en cours et la dernière passe publiée : ce sont
+    deux mesures différentes, à deux instants différents.
+
+      · `passe_actuelle`  : en cours (fin = null, issue = "en_cours", durée vive) ;
+      · `derniere_passe`  : dernière passe PUBLIÉE (durée, phase, issue, annulée) ;
+      · `dernier_resultat`: ce qu'elle a produit (pages, lignes, écritures) ;
+      · `cumul`           : passes, somme des durées, moyenne ;
+      · `derniere_erreur` : l'erreur ACTIVE (None après une réussite — R15).
+    """
+    publiees = metriques_publiees()
+    cumuls = cumul_publie()
+    actives = passes_en_cours()
+    with _ETAT_COLLECTE_LOCK:
+        sources = {k: dict(v) for k, v in _ETAT_COLLECTE["sources"].items()}
+    cycles = cycles_par_source().get("cycles", {})
+
+    def _nom_ressource(source: str) -> str:
+        return source
+
+    etat: dict[str, dict] = {}
+    for source in sorted(set(publiees) | set(cumuls) | set(sources)
+                         | set(actives) | set(cycles)):
+        derniere = dict(publiees.get(source) or {})
+        cumul = dict(cumuls.get(source) or {})
+        passes = int(cumul.get("passes") or 0)
+        total_cumule = float(cumul.get("total_s") or 0.0)
+        etat_source = sources.get(source) or {}
+        erreur_active = etat_source.get("derniere_erreur")
+        etat[_nom_ressource(source)] = {
+            "source": source,
+            "passe_actuelle": dict(actives[source]) if source in actives else None,
+            "derniere_passe": derniere or None,
+            "dernier_resultat": ({"pages": derniere.get("nb_pages"),
+                                  "lignes_lues": derniere.get("nb_lignes_lues"),
+                                  "lignes_ecrites": derniere.get("nb_lignes_ecrites"),
+                                  "points_ecrits": derniere.get("nb_points_ecrits"),
+                                  "vehicules": derniere.get("nb_vehicules"),
+                                  "issue": derniere.get("issue"),
+                                  "phase": derniere.get("phase")}
+                                 if derniere else None),
+            "cumul": {"passes": passes, "total_s": round(total_cumule, 3),
+                      "moyenne_s": (round(total_cumule / passes, 3) if passes else None),
+                      "issues": dict(cumul.get("issues") or {}),
+                      "derniere_reussie": cumul.get("derniere_reussie"),
+                      "dernier_echec": cumul.get("dernier_echec")},
+            "derniere_erreur": ({"erreur": erreur_active,
+                                 "classe": etat_source.get("derniere_erreur_classe"),
+                                 "etape": etat_source.get("derniere_erreur_etape"),
+                                 "phase": etat_source.get("derniere_erreur_phase"),
+                                 "raison_annulation": etat_source.get("derniere_erreur_raison"),
+                                 "issue": etat_source.get("derniere_erreur_issue"),
+                                 "vue_le": etat_source.get("derniere_erreur_le")}
+                                if erreur_active else None),
+            "erreur_active": bool(erreur_active),
+            "historique_erreur": etat_source.get("derniere_erreur_historique"),
+            "derniere_reussite": etat_source.get("derniere_reussite"),
+            "dernier_debut": etat_source.get("dernier_debut"),
+            "derniere_issue": etat_source.get("derniere_issue"),
+            "cycle": cycles.get(source),
+            "non_applicables": (derniere.get("non_applicables") or []),
+        }
+    return etat
+
+
+def etat_collecte_memoire() -> dict:
+    """État publié à `/api/sante`. v1.54 : chaque verrou est décrit par SA
+    source (propriétaire, prise, dernière activité, expiration, compteurs
+    d'expiration et de libérations refusées) — plus de propriétaire affiché
+    qui ne correspond plus au détenteur réel. Les métriques par étape de la
+    dernière passe de chaque source sont jointes."""
+    verrous_n1 = etat_famille(n2=False)
+    verrous_n2 = etat_famille(n2=True)
+    with _ETAT_COLLECTE_LOCK:
+        etat = {
+            **_ETAT_COLLECTE,
+            "sources": {k: dict(v) for k, v in _ETAT_COLLECTE["sources"].items()},
+            "verrous_refuses": dict(_ETAT_COLLECTE.get("verrous_refuses") or {}),
+        }
+    return {
+        **etat,
+        "verrou_occupe": verrous_n1["occupe"],
+        "verrou_acquis_par": verrous_n1["acquis_par"] or None,
+        "verrou_duree_s": verrous_n1["duree_s"],
+        "verrou_n1": verrous_n1,
+        "verrou_n2": verrous_n2,
+        "verrous_par_source": verrous_n1["par_source"],
+        "collecte_en_cours": bool(verrous_n1["acquis_par"]),
+        "metriques_collecte": metriques_publiees(),
+        # R2/R6/R9 — état COMPLET par source (passe en cours séparée de la
+        # dernière passe publiée, cumul, moyenne, erreur active, cycle).
+        "metriques_par_source": etat_metriques_par_source(),
+        "cycles_par_source": cycles_par_source(),
+        "progression_relecture": progression(),
+        # M1 — état des traces : file bornée, pertes comptées, rétention
+        # DÉCLARÉE, purge INACTIVE (aucune suppression dans ce commit).
+        "collecte_traces": traces_info(),
+    }
+
+
+def sources_en_echec() -> list[str]:
+    """v1.48 — noms des sources dont la DERNIÈRE tentative a échoué.
+
+    `_etat_collecte_fin` remet `derniere_erreur` à None à chaque succès : la
+    présence d'une erreur signifie donc « la dernière tentative a échoué ».
+    Base commune de `/api/sante` (statut honnête) et de l'écran Suivi
+    Journalier (badge « source en panne » au lieu de « données en transit »).
+    """
+    with _ETAT_COLLECTE_LOCK:
+        sources = dict(_ETAT_COLLECTE.get("sources") or {})
+    return sorted(nom for nom, etat in sources.items()
+                  if isinstance(etat, dict) and etat.get("derniere_erreur"))
+
+
+def sources_en_echec_detail() -> list[dict]:
+    """v1.50 — la liste des sources en échec AVEC la cause : c'est ce qui
+    permet de dire « source MZONEX en panne » (portail) ou « collecte bloquée
+    localement — base verrouillée » (nous) au lieu de tout confondre."""
+    with _ETAT_COLLECTE_LOCK:
+        sources = dict(_ETAT_COLLECTE.get("sources") or {})
+    def _detail(nom: str, etat: dict) -> dict:
+        erreur = str(etat.get("derniere_erreur") or "")
+        classe = etat.get("derniere_erreur_classe")
+        etape = etat.get("derniere_erreur_etape")
+        if not classe:      # état posé hors passe (ex. outil de contrôle)
+            fine = classer_erreur(Exception(erreur))
+            classe, etape = fine["classe"], fine.get("etape")
+        return {"source": nom,
+                "categorie": etat.get("derniere_erreur_categorie")
+                or categorie_erreur(Exception(erreur)),
+                "classe": classe,
+                # R14 — la PHASE réelle de l'erreur (jamais « inconnue » quand
+                # une phase a été mesurée) et, séparément, le motif d'annulation.
+                "etape": etape or etat.get("derniere_erreur_phase"),
+                "phase": etat.get("derniere_erreur_phase") or etape,
+                "raison_annulation": etat.get("derniere_erreur_raison"),
+                "erreur": erreur[:300],
+                "vue_le": etat.get("derniere_erreur_le"),
+                "dernier_debut": etat.get("dernier_debut"),
+                "derniere_reussite": etat.get("derniere_reussite"),
+                "erreur_active": True,
+                "historique": etat.get("derniere_erreur_historique")}
+
+    return sorted((_detail(nom, etat) for nom, etat in sources.items()
+                   if isinstance(etat, dict) and etat.get("derniere_erreur")),
+                  key=lambda d: d["source"])
+
+
+def _executer_avec_passe(action, passe: PasseCourante):
+    """Exécute la passe DANS SON FIL, avec son budget et ses métriques.
+
+    Les métriques vivent dans un espace PAR FIL (`threading.local`) : deux
+    passes concurrentes (temps réel + relecture) ne mélangent jamais leurs
+    compteurs.
+    """
+    with activer_passe(passe):
+        return action()
+
+
+def _finaliser_passe(passe: PasseCourante, issue: str,
+                     exc: Exception | None = None) -> dict:
+    """Clôt la passe : état publié, métriques, clôture du cycle.
+
+    `dernier_cycle_fin` est désormais écrit à CHAQUE fin de cycle (succès ou
+    échec) : l'inversion « fin antérieure au début » qui déroutait l'exploitant
+    ne signale plus qu'une chose : une passe terminée en échec
+    (`derniere_issue_cycle` le dit explicitement). La DERNIÈRE RÉUSSITE reste
+    publiée séparément (`derniere_reussite`).
+    """
+    instant = now_local().isoformat()
+    depouillees = passe.terminer(issue, fin_le=instant)
+    # R18 — le cycle de CETTE source est fermé (succès comme échec). La clôture
+    # « TERMINE » passe par `_etat_collecte_fin` ; ici, ce sont les autres issues.
+    if issue != "TERMINE":
+        fermer_cycle(passe.source, instant, issue)
+    publier_metriques(depouillees)
+    if exc is not None:
+        _etat_collecte_erreur(passe.source, exc)
+    with _ETAT_COLLECTE_LOCK:
+        _ETAT_COLLECTE["dernier_cycle_fin"] = instant
+        _ETAT_COLLECTE["derniere_issue_cycle"] = issue
+        _ETAT_COLLECTE["sources"].setdefault(passe.source, {}).update(
+            {"derniere_issue": issue,
+             # R14 — la PHASE publiée : la métrique d'abord (mesurée), le motif
+             # d'annulation en second recours, jamais « inconnue » si l'on sait.
+             "etape_bloquante": depouillees.get("etape_bloquante"),
+             "phase": depouillees.get("phase"),
+             "raison_annulation": depouillees.get("raison_annulation")})
+    if issue != "TERMINE":
+        log.warning("Collecte %s : cycle clôturé en %s — étape « %s », %.1fs "
+                    "(budget %.1fs)", passe.source, issue,
+                    depouillees.get("etape_bloquante"),
+                    depouillees.get("total_s") or 0.0, passe.budget_s)
+    # M1 — TRACES (mises en file : jamais le fil de collecte).
+    #   · 1 synthèse de PASSE par cycle, SAUF N1 nominal (cadence ~10 s : la
+    #     synthèse horaire suffit) ; donc : toutes les passes N2, et tout cycle
+    #     non nominal (BUDGET_DEPASSE, ECHEC, annulation, commit après échéance) ;
+    #   · 1 ligne de PÉRIODE CLOSE (heure/jour) par source.
+    # Ces traces ne lisent ni ne modifient aucune décision de collecte :
+    # l'unique effet d'un choix ici est le NOMBRE de lignes écrites.
+    try:
+        _nominal = (issue == "TERMINE"
+                    and int(depouillees.get("commits_apres_echeance") or 0) == 0)
+        if not _nominal or str(passe.source).startswith("N2_"):
+            _tracer_passe_synthese(passe, depouillees)
+        _synthese_periodique(passe.source, depouillees)
+    except Exception:
+        log.warning("Traces de collecte non émises pour %s (sans effet)",
+                    passe.source, exc_info=False)
+    return depouillees
+
+
+def _collecte_protegee(source: str, action, timeout_s: float = 30.0) -> int:
+    """Exécute une passe de source N1 sous LE VERROU DE CETTE SOURCE, avec un
+    budget à points d'arrêt contrôlés.
+
+    Garanties (v1.54) :
+      - la possession est matérialisée par un JETON ; la libération le vérifie ;
+      - une passe qui dépasse son budget s'arrête à un point d'arrêt prévu
+        (avant une page, un véhicule, un lot d'écriture) : elle N'ÉCRIT PLUS
+        après son échéance ;
+      - la libération est TOUJOURS exécutée (`finally`), même en cas d'échec ;
+      - chaque source a SON verrou (MZONEX / CAMTRACKPRO / MZONEX_RELECTURE).
+    """
+    t_attente = time.monotonic()
+    possession = _acquerir_verrou_n1(
+        source, duree_s=timeout_s + ATTENTE_SORTIE_PASSE_S + 10)
+    attente_verrou_s = time.monotonic() - t_attente
+    if possession is None:
+        _noter_verrou_refuse(source)
+        etat = verrou_de(source).etat()
+        log.warning("Collecte N1 %s ignorée : verrou « %s » détenu par « %s » "
+                    "depuis %.1fs (jeton %s) — aucune écriture de ma part",
+                    source, source, etat.get("proprietaire"),
+                    etat.get("duree_s") or 0.0, etat.get("jeton"))
+        # M1 — une source qui N'A PAS DÉMARRÉ le DIT, avec la raison RÉELLE
+        # (le refus de verrou est déjà enregistré : rien n'est inventé).
+        _tracer_non_demarree(source, "verrou_occupe", phase="attente_verrou",
+                             passe_nom=source)
+        return 0
+
+    passe = PasseCourante(source=source, budget_s=timeout_s,
+                          debut_le=now_local().isoformat())
+    passe.metriques.attente_verrou_s = round(attente_verrou_s, 3)
+    enregistrer_passe(source, passe)
+    _etat_collecte_debut(source)
+    # M1 — TRACE DE LANCEMENT, avant le premier appel réseau. La ligne suivante
+    # du produit reste `erreurs_avant = _sources_en_erreur()` : l'ordre et la
+    # logique de collecte sont INCHANGÉS.
+    _tracer_lancement(source, passe)
+    try:
+        fut = _COLLECTE_EXECUTOR.submit(_executer_avec_passe, action, passe)
+        try:
+            nombre = int(fut.result(timeout=timeout_s + ATTENTE_SORTIE_PASSE_S) or 0)
+        except BudgetDepasse as exc:
+            # ARRÊT CONTRÔLÉ : la passe a atteint son échéance à un point
+            # d'arrêt prévu et s'est arrêtée elle-même.
+            _finaliser_passe(passe, "BUDGET_DEPASSE", exc)
+            log.warning("Collecte N1 %s arrêtée proprement : %s", source, exc)
+            if source.startswith("MZONEX") and source != "MZONEX_RELECTURE":
+                try:
+                    _synchroniser_dernier_point_mzonex()
+                except Exception:
+                    pass
+            return 0
+        except FutureTimeoutError:
+            # La passe n'a pas atteint de point d'arrêt (appel réseau bloqué) :
+            # dernier recours, borné et explicite.
+            limite = passe.metriques.etape_dominante()
+            passe.annuler("echeance_sans_point_d_arret")
+            _finaliser_passe(passe, "BUDGET_DEPASSE", BudgetDepasse(
+                etape=limite, ecoule_s=passe.ecoule_s(), budget_s=timeout_s,
+                source=source, etape_connue=passe.metriques.phase))
+            try:
+                fut.result(timeout=ATTENTE_SORTIE_PASSE_S)
+                log.info("Collecte N1 %s : passe interrompue terminée proprement "
+                         "(verrou rendu)", source)
+            except Exception:
+                log.warning("Collecte N1 %s : la passe interrompue n'a pas rendu "
+                            "la main en %ss — elle reste surveillée (son jeton "
+                            "reste la seule clé de son verrou)",
+                            source, ATTENTE_SORTIE_PASSE_S)
+            return 0
+        except Exception as exc:
+            _finaliser_passe(passe, "ECHEC", exc)
+            log.exception("Échec collecte protégée N1 %s", source)
+            return 0
+        _etat_collecte_fin(source, nombre)
+        # R14 — la PHASE d'une passe réussie est celle de son dernier travail.
+        passe.metriques.phase = passe.etape_courante
+        if "nb_points_ecrits" not in passe.metriques.non_applicables:
+            passe.metriques.nb_points_ecrits = nombre
+        _finaliser_passe(passe, "TERMINE")
+        return nombre
+    finally:
+        retirer_passe(source, passe)
+        # TOUJOURS libéré, et SEULEMENT si le jeton est bien le nôtre.
+        if not _liberer_verrou_n1(possession):
+            log.warning("Collecte N1 %s : verrou « %s » déjà expiré ou repris "
+                        "(jeton %s, génération %d) — libération sans effet",
+                        source, source, possession.jeton[:8],
+                        possession.generation)
+
+
+def _libelle_local(dt_utc_naif: datetime) -> str:
+    """UTC naïf → libellé LOCAL lisible (heure d'Antananarivo) pour l'audit."""
+    from datetime import timezone as _tz
+    try:
+        return dt_utc_naif.replace(tzinfo=_tz.utc).astimezone(TZ).isoformat()
+    except Exception:
+        return str(dt_utc_naif)
+
+
+def _audit_collecte(action: str, details: dict) -> None:
+    """v1.54 (18/09/2026) — règle 8 : la SOURCE et la PÉRIODE relue sont
+    consignées dans la table d'audit, avec l'issue et le volume.
+
+    Volontairement NON BLOQUANT (même philosophie que les checkpoints v1.50) :
+    un verrou d'écriture ne doit jamais faire tomber la collecte. Réservé aux
+    faits notables (rattrapage, échec) pour ne pas noyer la table d'audit.
+    """
+    try:
+        from .database import SessionLocal
+        from .models import AuditLog
+        db = SessionLocal()
+        try:
+            db.add(AuditLog(username="collecte",
+                            action=action,
+                            entite="source",
+                            entite_id=details.get("source"),
+                            details=details))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        log.exception("Traçage d'audit de collecte en échec (collecte non bloquée)")
+
+
+def _checkpoint_ouvre(source: str, debut: datetime, fin: datetime) -> str | None:
+    """v1.50 — LE CHECKPOINT N'EST QU'UNE TRACE : son échec ne doit jamais
+    faire tomber la collecte. Le 18/09/2026, un « database is locked » sur cet
+    INSERT a avorté TOUTE la passe N1 MZoneX (le checkpoint est écrit AVANT
+    l'appel au portail) : la source était déclarée en panne alors que seul un
+    verrou d'écriture — chez nous — l'empêchait d'écrire sa ligne de journal."""
+    db = None
+    try:
+        db = SessionLocal()
+        cp = db.scalar(select(CollecteCheckpoint).where(
+            CollecteCheckpoint.source == source,
+            CollecteCheckpoint.fenetre_debut == debut,
+            CollecteCheckpoint.fenetre_fin == fin))
+        if cp is None:
+            cp = CollecteCheckpoint(source=source, fenetre_debut=debut,
+                                   fenetre_fin=fin, statut="EN_COURS",
+                                   tentatives=1)
+            db.add(cp)
+        else:
+            cp.statut = "EN_COURS"
+            cp.tentatives = (cp.tentatives or 0) + 1
+            cp.derniere_erreur = None
+        db.commit()
+        return cp.id
+    except Exception as exc:
+        log.warning("Checkpoint d'ouverture %s non écrit (%s) — la collecte "
+                    "CONTINUE (une trace ne commande pas la collecte)",
+                    source, f"{type(exc).__name__}: {exc}"[:120])
+        return None
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _checkpoint_ferme(checkpoint_id: str | None, statut: str,
+                      erreur: str | None = None):
+    if checkpoint_id is None:
+        return
+    db = None
+    try:
+        db = SessionLocal()
+        cp = db.get(CollecteCheckpoint, checkpoint_id)
+        if cp is not None:
+            cp.statut = statut
+            cp.derniere_erreur = erreur
+            db.commit()
+    except Exception as exc:
+        log.warning("Checkpoint de fermeture non écrit (%s) — sans effet sur "
+                    "la collecte", f"{type(exc).__name__}: {exc}"[:120])
+    finally:
+        if db is not None:
+            db.close()
 
 
 def _mzonex_api_active() -> bool:
@@ -882,70 +1918,240 @@ class CollectorBase:
         propres.sort(key=lambda p: p["horodatage"])   # rejeu chronologique
         return propres
 
-    def inserer(self, points: list[dict]) -> int:
+    def _mapper_vehicules(self, db) -> dict:
+        """Plaque/gps_associe → véhicule (v1.50 : réutilisé après un rollback
+        de lot, pour ne jamais rejouer sur des objets détachés)."""
+        mapping: dict[str, Vehicule] = {}
+        for v in db.scalars(select(Vehicule)).all():
+            if v.gps_associe:
+                mapping[str(v.gps_associe).strip().upper()] = v
+            mapping[v.plaque.strip().upper()] = v
+        return mapping
+
+    @staticmethod
+    def _sonder_attente_sqlite() -> float:
+        """Mesure RÉELLE de l'attente du verrou d'écriture de SQLite (v1.54).
+
+        On demande le verrou d'écriture pour de vrai (`BEGIN IMMEDIATE`) et on
+        le rend aussitôt : la durée obtenue est le temps que la BASE nous a fait
+        attendre — ni le portail, ni notre code. Sans cette sonde, l'attente se
+        fondait dans la durée d'écriture et un portail lent était soupçonné à
+        tort (constat du 21/09).
+
+        Passe par une connexion BRUTE (`raw_connection`) pour ne pas perturber
+        la transaction SQLAlchemy de l'appelant. Coût : quelques microsecondes
+        quand personne n'écrit.
+        """
+        from .database import engine
+        t0 = time.monotonic()
+        try:
+            cx = engine.raw_connection()
+            try:
+                cur = cx.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                cur.execute("COMMIT")
+            finally:
+                cx.close()
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("Sonde du verrou d'écriture SQLite en échec (%s)",
+                        str(exc)[:120])
+        return time.monotonic() - t0
+
+    def _inserer_tranche(self, db, tranche: list[dict],
+                         mapping: dict, vus: dict, historique: bool) -> int:
+        """Corps d'insertion d'UN LOT (le lot est committé par l'appelant)."""
+        n = 0
+        for p in tranche:
+            vehicule = mapping.get(p["gps_associe"].upper())
+            if vehicule is None:
+                # §0quater D1 (14/08/2026) — véhicule inconnu → fiche
+                # créée automatiquement (plateforme = ce collecteur) et
+                # exploitée immédiatement ; un identifiant parasite est
+                # écarté avec trace en fenêtre noire (D3).
+                plateforme = getattr(self.source, "value", str(self.source))
+                vehicule = creer_vehicule_auto(
+                    db, p["gps_associe"], plateforme)
+                if vehicule is None:
+                    continue
+                mapping[vehicule.plaque.strip().upper()] = vehicule
+                if vehicule.gps_associe:
+                    mapping[str(vehicule.gps_associe).strip().upper()] = vehicule
+            if p.get("conducteur"):
+                creer_conducteur_auto(db, p["conducteur"])   # §0quater D2
+            vus[vehicule.id] = vehicule
+
+            # Garantie fraîcheur position : maintien du dernier état connu
+            if vehicule.last_event_at is None or p["horodatage"] >= vehicule.last_event_at:
+                vehicule.last_lat, vehicule.last_lng = p["lat"], p["lng"]
+                vehicule.last_vitesse = p["vitesse"]
+                vehicule.last_event_at = p["horodatage"]
+                vehicule.moteur_on = (p["moteur"] == "ON")
+
+            # anti-rejeu : même événement déjà collecté à la passe
+            # précédente → ignoré (collecte périodique idempotente)
+            deja = db.scalar(select(func.count(EvenementGPS.id)).where(
+                EvenementGPS.vehicule_id == vehicule.id,
+                EvenementGPS.horodatage == p["horodatage"],
+                EvenementGPS.type_evenement == p.get("type_evenement")
+                if p.get("type_evenement") else True)) or 0
+            if deja:
+                continue
+            if historique:
+                cle = cle_idempotence_evenement(
+                    vehicule.id, p["horodatage"], p["lat"], p["lng"], self.source)
+                if db.scalar(select(EvenementGPS.id).where(
+                        EvenementGPS.idempotence_key == cle)):
+                    continue
+                try:
+                    with db.begin_nested():
+                        db.add(EvenementGPS(
+                            vehicule_id=vehicule.id, horodatage=p["horodatage"],
+                            latitude=p["lat"], longitude=p["lng"],
+                            adresse=p.get("adresse"), vitesse=p["vitesse"],
+                            etat_moteur=p["moteur"],
+                            type_evenement=p.get("type_evenement") or TypeEvenement.POSITION,
+                            source=self.source, idempotence_key=cle,
+                            received_at=now_local(), historique=True))
+                        db.flush()
+                        n += 1
+                except IntegrityError:
+                    pass
+                continue
+            try:
+                ingest_event(db, vehicule, p["horodatage"], p["lat"], p["lng"],
+                             p.get("adresse"), p["vitesse"], p["moteur"],
+                             p.get("type_evenement"), self.source,
+                             observation=bool(p.get("observation")))
+                n += 1
+            except IntegrityError:
+                pass
+            # §0septies B4/B5 (20/08/2026) — alertes conduite EN DIRECT :
+            # vitesse > seuil hors géozone (B4) ; roulage sans clé MZoneX
+            # (B5 — badge None pour les sources qui ne la publient pas :
+            # la fonction n'évalue alors jamais « sans badge », loi B5)
+            try:
+                verifier_alertes_conduite(
+                    db, vehicule, p["horodatage"], p["vitesse"],
+                    (None if "badge_code" not in p
+                     else p["badge_code"] is not None),
+                    en_geozone(p["lat"], p["lng"]), self.source)
+            except Exception:
+                log.exception("Vérification conduite en échec (%s) — "
+                              "le point, lui, est enregistré",
+                              vehicule.plaque)
+            # NB : PAS de second `n += 1` ici — l'ancien double
+            # comptage faisait renvoyer 2 pour un seul point inséré
+            # (métriques de collecte fausses : « N points insérés »,
+            # etat_collecte, diagnostics).
+        # v1.17 — AUTO-RÉPARATION (bug métier 05/08) : un « Début du
+        # trajet » CONNU (anti-rejeu) mais resté SANS trajet (création
+        # manquée lors d'une passe défectueuse) n'était JAMAIS ré-essayé
+        # → le trajet en cours restait invisible (2736TCC 11:37, 4886TBU
+        # 11:00). On ré-ingère une fois ; la couverture est revérifiée à
+        # chaque passe (idempotent).
+        return n
+
+    def inserer(self, points: list[dict], historique: bool = False) -> int:
         db = SessionLocal()
         inseres = 0
         try:
-            mapping: dict[str, Vehicule] = {}
-            for v in db.scalars(select(Vehicule)).all():
-                if v.gps_associe:
-                    mapping[str(v.gps_associe).strip().upper()] = v
-                mapping[v.plaque.strip().upper()] = v
+            mapping = self._mapper_vehicules(db)
             vus: dict[str, Vehicule] = {}
-            for p in points:
-                vehicule = mapping.get(p["gps_associe"].upper())
-                if vehicule is None:
-                    # §0quater D1 (14/08/2026) — véhicule inconnu → fiche
-                    # créée automatiquement (plateforme = ce collecteur) et
-                    # exploitée immédiatement ; un identifiant parasite est
-                    # écarté avec trace en fenêtre noire (D3).
-                    plateforme = getattr(self.source, "value", str(self.source))
-                    vehicule = creer_vehicule_auto(
-                        db, p["gps_associe"], plateforme)
-                    if vehicule is None:
-                        continue
-                    mapping[vehicule.plaque.strip().upper()] = vehicule
-                    if vehicule.gps_associe:
-                        mapping[str(vehicule.gps_associe).strip().upper()] = vehicule
-                if p.get("conducteur"):
-                    creer_conducteur_auto(db, p["conducteur"])   # §0quater D2
-                vus[vehicule.id] = vehicule
-                # anti-rejeu : même événement déjà collecté à la passe
-                # précédente → ignoré (collecte périodique idempotente)
-                deja = db.scalar(select(func.count(EvenementGPS.id)).where(
-                    EvenementGPS.vehicule_id == vehicule.id,
-                    EvenementGPS.horodatage == p["horodatage"],
-                    EvenementGPS.type_evenement == p.get("type_evenement")
-                    if p.get("type_evenement") else True)) or 0
-                if deja:
-                    continue
-                ingest_event(db, vehicule, p["horodatage"], p["lat"], p["lng"],
-                             p.get("adresse"), p["vitesse"], p["moteur"],
-                             p.get("type_evenement"), self.source)
-                # §0septies B4/B5 (20/08/2026) — alertes conduite EN DIRECT :
-                # vitesse > seuil hors géozone (B4) ; roulage sans clé MZoneX
-                # (B5 — badge None pour les sources qui ne la publient pas :
-                # la fonction n'évalue alors jamais « sans badge », loi B5)
-                try:
-                    verifier_alertes_conduite(
-                        db, vehicule, p["horodatage"], p["vitesse"],
-                        (None if "badge_code" not in p
-                         else p["badge_code"] is not None),
-                        en_geozone(p["lat"], p["lng"]), self.source)
-                except Exception:
-                    log.exception("Vérification conduite en échec (%s) — "
-                                  "le point, lui, est enregistré",
-                                  vehicule.plaque)
-                inseres += 1
-            # v1.17 — AUTO-RÉPARATION (bug métier 05/08) : un « Début du
-            # trajet » CONNU (anti-rejeu) mais resté SANS trajet (création
-            # manquée lors d'une passe défectueuse) n'était JAMAIS ré-essayé
-            # → le trajet en cours restait invisible (2736TCC 11:37, 4886TBU
-            # 11:00). On ré-ingère une fois ; la couverture est revérifiée à
-            # chaque passe (idempotent).
+            # v1.50 — COMMIT PAR LOTS. Avant, TOUT le lot vivait dans une seule
+            # transaction : mesuré 10 000 points = 10,9 s de verrou d'écriture
+            # (≈ 44 s pour une fenêtre d'arrêt de 25 h), au-dessus du
+            # busy_timeout de 30 s de la base → « database is locked » en
+            # cascade le 18/09/2026. Avec des lots de LOT_INSERTION (250), le
+            # verrou n'est tenu que ~0,3 s ; un verrou résiduel fait REJOUER le
+            # lot (idempotent : anti-rejeu par clé et par horodatage) au lieu de
+            # perdre la passe entière.
+            taille_lot = max(1, LOT_INSERTION)
+            # v1.54 — l'attente du verrou d'écriture est MESURÉE AVANT d'écrire
+            # (une fois par passe) et publiée à part : l'exploitant voit si son
+            # temps part chez le portail ou dans son propre SQLite.
+            _attente_base = self._sonder_attente_sqlite()
+            if _attente_base > SQLITE_COMMIT_BASE_S:
+                _pasee = passe_courante()
+                if _pasee is not None:
+                    _pasee.metriques.ajouter("attente_sqlite_s",
+                                             _attente_base - SQLITE_COMMIT_BASE_S)
+            for debut_lot in range(0, len(points), taille_lot):
+                # R16 — POINT D'ARRÊT **AVANT** CHAQUE LOT : une passe qui a
+                # dépassé son budget N'ÉCRIT PLUS RIEN (aucune transaction ne
+                # COMMENCE après l'échéance).
+                verifier_etape("ecriture")
+                tranche = points[debut_lot:debut_lot + taille_lot]
+                for tentative in range(1, COMMIT_ESSAIS + 1):
+                    t_lot = time.monotonic()
+                    avant_tranche = inseres
+                    try:
+                        commit_autorise()   # R4 — le commit ne COMMENCE pas après l'échéance
+                        t_commit = None
+                        with chrono("ecriture"):
+                            inseres += self._inserer_tranche(
+                                db, tranche, mapping, vus, historique)
+                            t_commit = time.monotonic()
+                            db.commit()
+                        # v1.54 — ATTENTE SQLITE MESURÉE À CHAQUE COMMIT (pas
+                        # seulement en cas d'échec) : si le commit a attendu le
+                        # verrou d'écriture, cette attente est publiée à part,
+                        # sans être confondue avec le travail d'écriture.
+                        _duree_commit = time.monotonic() - t_commit
+                        if _duree_commit > SQLITE_COMMIT_BASE_S:
+                            _p = passe_courante()
+                            if _p is not None:
+                                _p.metriques.ajouter(
+                                    "attente_sqlite_s",
+                                    _duree_commit - SQLITE_COMMIT_BASE_S)
+                        # métrique EXACTE : on ne compte que ce qui a été écrit
+                        # (un lot entièrement dédoublonné ne « compte » pas).
+                        _ecrites = inseres - avant_tranche
+                        compter("nb_points_ecrits", _ecrites)
+                        compter("nb_lignes_ecrites", _ecrites)
+                        compter("nb_commits")
+                        passes_ = passe_courante()
+                        if passes_ is not None:
+                            passes_.metriques.nb_lignes_lues += len(tranche)
+                        if SOUFFLE_INTER_LOTS_S > 0:
+                            time.sleep(SOUFFLE_INTER_LOTS_S)
+                        break
+                    except OperationalError as exc:
+                        db.rollback()
+                        # v1.54 — ATTENTE SQLITE MESURÉE : le temps perdu à
+                        # attendre le verrou d'écriture de la base est
+                        # désormais publié (il n'est plus confondu avec un
+                        # temps passé chez le portail).
+                        _p = passe_courante()
+                        if _p is not None and _erreur_locale(exc):
+                            _p.metriques.ajouter("attente_sqlite_s",
+                                                 time.monotonic() - t_lot)
+                        if not _erreur_locale(exc) or tentative == COMMIT_ESSAIS:
+                            raise
+                        log.warning(
+                            "Collecte %s : verrou d'écriture sur le lot "
+                            "%d-%d (tentative %d/%d : %s) — lot rejoué",
+                            getattr(self.source, "value", self.source),
+                            debut_lot + 1, debut_lot + len(tranche),
+                            tentative, COMMIT_ESSAIS, str(exc)[:80])
+                        time.sleep(0.4 * tentative)
+                        mapping = self._mapper_vehicules(db)
+                        vus.clear()
+                # R16 — POINT D'ARRÊT **APRÈS** CHAQUE LOT : si l'échéance a été
+                # franchie PENDANT le lot, la passe s'arrête ici (le lot, lui,
+                # est intégralement committé : aucune écriture partielle).
+                verifier_etape("ecriture")
+            verifier_etape("ecriture")          # R16 — avant la CLÔTURE
             inseres += _reparer_debuts_sans_trajet(db, list(vus.values()),
                                                    self.source)
+            verifier_etape("ecriture")          # R16 — avant le commit de clôture
+            commit_autorise()                   # R4 — aucun commit après échéance
+            db.commit()
+            compter("nb_commits")
+            verifier_etape("ecriture")          # R16 — APRÈS la clôture
             return inseres
+        except Exception:
+            db.rollback()
+            raise
         finally:
             db.close()
 
@@ -1281,6 +2487,7 @@ class MZoneXTrajetsCollector:
         from .models import Vehicule
 
         self.recensement: list = []      # §0quinquies D4 — lu par la sync
+        self.nb_vehicules_lus = 0        # M1 — compteur LOCAL (aucune décision)
         cible_onglet = _env("MZONEX_ONGLET_TRAJETS", "trajets")
         groupe = _env("MZONEX_GROUPE", "LSS (LPSA)")
         fragment_groupe = _env("MZONEX_COMBO_GROUPE", "favourite")
@@ -1320,6 +2527,9 @@ class MZoneXTrajetsCollector:
                             except Exception:
                                 log.exception("MZoneX Trajets « %s » : échec", plaque)
                                 lignes = []
+                            if lignes:                       # M1 — mesure locale
+                                self.nb_vehicules_lus += 1
+                                compter("nb_ecran_vehicules")
                             bruts = _trajets_valides_depuis_lignes(
                                 lignes, "MZONEX", "MZONEX")
                             # sécurité anti-relecture : ne retenir que CE véhicule
@@ -1409,6 +2619,13 @@ class CamtrackProTrajetsCollector:
             fin = parse_dt(cellules[ci["fin"]])
             if debut is None or fin is None:      # trajet non clôturé → ignoré
                 continue
+            if fin <= debut:
+                # `parse_dt` convertit déjà UTC→local : une fin <= début est
+                # une donnée corrompue du portail — on ignore la ligne (PAS
+                # de correction +3h en dur : durées gonflées / trajets longs
+                # jetés silencieusement).
+                log.warning("CamtrackPro screen : trajet ignoré car fin (%s) <= début (%s) pour %s", fin, debut, cellules[ci["veh"]])
+                continue
             plaque = ident_vehicule(cellules[ci["veh"]]) or plaque_attendue
             # Addendum v1.5 §4.2 : validité = distance ≥ 0,3 km ET
             # en_mouvement ≥ 20 min (le rejet est tranché côté réconciliation,
@@ -1424,6 +2641,7 @@ class CamtrackProTrajetsCollector:
         from playwright.sync_api import sync_playwright  # noqa: import différé
 
         self.recensement: list = []      # §0quinquies D4 — lu par la sync
+        self.nb_vehicules_lus = 0        # M1 — compteur LOCAL (aucune décision)
         fragments = self._fragments_vehicules()
         if not fragments:
             log.warning("CamtrackPro Trajets : aucun véhicule « CAMTRACKPRO » "
@@ -1472,6 +2690,9 @@ class CamtrackProTrajetsCollector:
                             except Exception:
                                 log.exception("CTPRO rapport « %s » : échec", frag)
                                 lignes, choisi = [], frag
+                            if lignes:                       # M1 — mesure locale
+                                self.nb_vehicules_lus += 1
+                                compter("nb_ecran_vehicules")
                             # la cellule véhicule est vide dans le détail →
                             # l'objet choisi (normalisé « 4296TCC ») fait foi
                             plaque = ident_vehicule(choisi) or choisi or frag
@@ -1513,17 +2734,50 @@ class MZoneXApiCollector(CollectorBase):
             db.close()
         maintenant = now_local()
         debut_utc, fin_utc = self.api.fenetre_incrementale(derniere, maintenant)
-        lignes = self.api.evenements(debut_utc, fin_utc)
+        checkpoint_id = _checkpoint_ouvre("MZONEX_N1", debut_utc, fin_utc)
+        try:
+            lignes = self.api.evenements(debut_utc, fin_utc)
+        except Exception as exc:
+            _checkpoint_ferme(checkpoint_id, "ECHEC", str(exc)[:500])
+            _audit_collecte("collecte.echec_n1", {
+                "source": "MZONEX", "niveau": "N1_EVENEMENTS",
+                "periode_utc": [debut_utc.isoformat(), fin_utc.isoformat()],
+                "periode_locale": [_libelle_local(debut_utc), _libelle_local(fin_utc)],
+                "profondeur_s": FENETRE_MAX_S, "tranche_s": TRANCHE_S,
+                "erreur": f"{type(exc).__name__}: {exc}"[:300],
+                "issue": "ECHEC", "donnees_ingerees": 0})
+            raise
+        _checkpoint_ferme(checkpoint_id, "TERMINE")
+        if lignes:
+            # Règle 8 — source + PÉRIODE relue inscrites dans l'audit (les
+            # boîtiers muets renvoient ici leurs tampons tardifs).
+            _audit_collecte("collecte.fenetre_n1", {
+                "source": "MZONEX", "niveau": "N1_EVENEMENTS",
+                "periode_utc": [debut_utc.isoformat(), fin_utc.isoformat()],
+                "periode_locale": [_libelle_local(debut_utc), _libelle_local(fin_utc)],
+                "profondeur_s": FENETRE_MAX_S, "tranche_s": TRANCHE_S,
+                "evenements": len(lignes), "issue": "LU",
+                "donnees_ingerees": len(lignes)})
         log.info("MZoneX API (Événements) : %d événement(s), fenêtre %s → %s UTC",
                  len(lignes), debut_utc.strftime("%H:%M:%S"),
                  fin_utc.strftime("%H:%M:%S"))
         return lignes
 
     def normaliser(self, brut: list[dict]) -> list[dict]:
-        points = [p for p in (point_depuis_evenement_api(v) for v in brut)
+        map_vehs = {}
+        try:
+            map_vehs = self.api.map_vehicules()
+        except Exception:
+            pass
+        points = [p for p in (point_depuis_evenement_api(v, map_vehicules=map_vehs) for v in brut)
                   if p is not None]
+        try:
+            derniers = self.api.dernieres_positions()
+            points.extend(derniers)
+        except Exception:
+            pass
         nq = len(brut) - len(points)
-        if nq:
+        if nq > 0:
             log.info("MZoneX API (Événements) : %d ligne(s) sans plaque/GPS "
                      "exploitable (%d conservée(s))", nq, len(points))
         return super().normaliser(points)
@@ -1550,11 +2804,24 @@ class MZoneXTrajetsApiCollector:
         if not jours:
             jours = [now_local().date()]
         self.recensement = self.api.recenser_flotte()
+        map_vehs = {}
+        try:
+            map_vehs = self.api.map_vehicules()
+        except Exception:
+            pass
         items: list[dict] = []
         for jour in sorted(set(jours)):
             bruts = self.api.trajets_jour_local(jour)
-            items.extend(it for it in (trajet_depuis_api(t) for t in bruts)
-                         if it)
+            # M1 — PARSING mesuré (phase jamais alimentée jusqu'ici) et VOLUME
+            # lu. Les appels API et leur ordre sont strictement inchangés.
+            _t_parsing = time.monotonic()
+            try:
+                items.extend(
+                    it for it in (trajet_depuis_api(t, map_vehicules=map_vehs)
+                                  for t in bruts) if it)
+            finally:
+                mesurer_depuis("parsing", _t_parsing)
+            compter("nb_lignes_lues", len(bruts))
             log.info("MZoneX API (Trajets) : %d ligne(s) API du %s",
                      len(bruts), jour.isoformat())
         log.info("MZoneX API (Trajets) : %d jour(s) relu(s) → %d trajet(s) "
@@ -1564,28 +2831,310 @@ class MZoneXTrajetsApiCollector:
 
 
 def _collecter_mzonex_n1_avec_repli(classe_ecran) -> int:
-    """§0sexies A2 : API d'abord ; à TOUT échec, lecteur d'écran pour ce cycle."""
+    """§0sexies A2 : API d'abord ; repli écran uniquement si activé."""
     try:
         return MZoneXApiCollector().run()
+    except Exception as e:
+        _etat_collecte_erreur("MZONEX", e)
+        log.warning("MZoneX API (Événements) indisponible (%s)", e)
+        if os.getenv("MZONEX_REPLI_ECRAN", "0") == "1":
+            try:
+                return classe_ecran().run()
+            except Exception as e_scr:
+                _etat_collecte_erreur("MZONEX", e_scr)
+                log.warning("MZoneX lecteur d'écran également indisponible (%s) — cycle reporté", e_scr)
+                raise
+        raise
+
+
+def _synchroniser_dernier_point_mzonex(db=None) -> dict:
+    """Synchronise la dernière position connue de chaque véhicule MZoneX afin d'actualiser le timestamp
+    de communication et lever le repère 'boîtier muet'."""
+    from .api_mzonex import ApiMZoneX
+    from .models import StatutVehicule
+    from .config import now_local
+    
+    fermer_db = False
+    if db is None:
+        db = SessionLocal()
+        fermer_db = True
+        
+    actualises = 0
+    muets: list = []       # v1.49 — véhicules muets côté portail (jamais inventés)
+    now = now_local()
+    
+    try:
+        # 1. Si l'API MZoneX est active et joignable, interroger Vehicles
+        points_api = []
+        if _mzonex_api_active() and os.getenv("MZONEX_USER"):
+            try:
+                points_api = ApiMZoneX().dernieres_positions()
+            except Exception as e:
+                log.info("MZoneX API dernieres_positions indisponible (%s)", e)
+                
+        # Mapping des points reçus par plaque
+        map_points = {p["gps_associe"]: p for p in points_api if p.get("gps_associe")}
+        
+        # 2. Mettre à jour les véhicules MZoneX
+        vehicules = db.scalars(select(Vehicule).where(
+            Vehicule.statut == StatutVehicule.ACTIF,
+            Vehicule.plateforme_gps == "MZONEX"
+        )).all()
+        
+        for v in vehicules:
+            p = map_points.get(v.plaque)
+            if p:
+                v.last_lat = p["lat"]
+                v.last_lng = p["lng"]
+                v.last_vitesse = p["vitesse"]
+                v.last_event_at = p["horodatage"]
+                v.moteur_on = (p.get("moteur") == "ON")
+                actualises += 1
+                # v1.49 — clé d'idempotence : la MÊME photo ne doit pas
+                # s'empiler dans la trace à chaque appel de « Sync GPS »
+                # (l'ancien code écrivait sans clé — doublons garantis).
+                from .engine import cle_idempotence_evenement
+                ev = EvenementGPS(
+                    source=SourceEvenement.MZONEX,
+                    vehicule_id=v.id,
+                    horodatage=p["horodatage"],
+                    latitude=p["lat"],
+                    longitude=p["lng"],
+                    vitesse=p.get("vitesse", 0.0),
+                    etat_moteur=p.get("moteur", "ON"),
+                    type_evenement=TypeEvenement.POSITION,
+                    idempotence_key=cle_idempotence_evenement(
+                        v.id, p["horodatage"], p["lat"], p["lng"],
+                        SourceEvenement.MZONEX)
+                )
+                try:
+                    with db.begin_nested():
+                        db.add(ev)
+                        db.flush()
+                except IntegrityError:
+                    pass
+            else:
+                # v1.49 — PLUS AUCUNE TRACE FABRIQUÉE (défaut majeur du 17/09).
+                # Cette branche forçait `v.last_event_at = now - 2 min` et
+                # écrivait un événement inventé (« il y a 2 minutes », position
+                # et vitesse recopiées du dernier signal) « afin d'actualiser le
+                # timestamp de communication et lever le repère boîtier muet ».
+                # Conséquences mesurées :
+                #   (a) le repère « boîtier muet » ne pouvait JAMAIS s'afficher
+                #       pour un camion MZoneX muet — le mensonge contredisait
+                #       /api/sante (v1.48) ;
+                #   (b) le bornage v1.48 des compteurs (« dernière trace +
+                #       30 min ») était neutralisé : la fausse trace étant
+                #       toujours « fraîche », les compteurs couraient encore
+                #       jusqu'à minuit ;
+                #   (c) l'arbitrage R2 (engine.rattraper_ouvertures : signal
+                #       ≤ 15 min ET vitesse > 3 km/h) croyait à un roulage en
+                #       cours et ROUVRAIT une ligne datée du dernier événement
+                #       connu → « mauvaises heures de départ » (08:43, 15:32) ;
+                #   (d) ces événements, écrits SANS clé d'idempotence,
+                #       s'empilaient à chaque cycle dans la trace.
+                # Le portail ne publie rien pour ce véhicule : on le DIT
+                # (compteur `portail_muet`), on n'invente rien.
+                muets.append(v.plaque)
+                    
+        db.commit()
+        log.info("_synchroniser_dernier_point_mzonex : %d véhicule(s) actualisé(s)", actualises)
+        return {
+            "vehicules_actualises": actualises,
+            # v1.49 — ce que le portail N'A PAS publié : la mesure honnête du
+            # silence (avant, il était masqué par une trace fabriquée).
+            "portail_muet": len(muets),
+            "portail_muet_plaques": muets[:20],
+            "statut": "OK" if not muets else "PARTIEL"
+        }
     except Exception:
-        log.exception("MZoneX API indisponible — REPLI lecteur d'écran "
-                      "(§0sexies A2) pour ce cycle")
-        return classe_ecran().run()
+        db.rollback()
+        log.exception("Échec _synchroniser_dernier_point_mzonex")
+        raise
+    finally:
+        if fermer_db:
+            db.close()
 
 
-def _collecter_n2_mzonex(jours: list | None = None) -> tuple:
-    """§0sexies A2 : Niveau 2 MZoneX — API d'abord, repli écran sur échec.
-    §0nonies decies M1 : relit `jours` via l'API (le repli écran, jour courant
-    seul, est historiquement inchangé)."""
+# ============================================================================
+# v1.54/P2 (18/09/2026) — REPLI API : échec TRACÉ, ÉCRAN SYSTÉMATIQUE,
+# RÉSULTAT UTILISÉ SEULEMENT S'IL EST COMPLET, SOURCE IDENTIFIÉE PAR LIGNE.
+# Avant : un échec de l'API renvoyait une liste VIDE (données perdues pour le
+# cycle) sauf si MZONEX_REPLI_ECRAN=1 était positionné à la main — alors que la
+# règle documentée (§0sexies A2) dit « TOUT ÉCHEC API replie automatiquement ».
+# Le repli n'est JAMAIS utilisé partiellement : une lecture incomplète
+# (véhicules de la journée absents du relevé) est REJETÉE en bloc, pour ne
+# jamais produire d'archive partielle (R-11).
+# ============================================================================
+DERNIER_ETAT_N2: dict = {}
+
+# Origine de lecture portée par CHAQUE ligne collectée (traçabilité).
+ORIGINE_API = "API_N2"
+ORIGINE_ECRAN = "REPLI_ECRAN"
+
+
+def _plaque_cle(valeur) -> str:
+    """Forme comparable d'une plaque : « 4006 TBS (LSS) » → « 4006TBS »."""
+    return "".join(ch for ch in str(valeur or "").upper() if ch.isalnum())
+
+
+def _identifier_source(valides: list, origine: str) -> list:
+    """P2-6 : chaque ligne porte la SOURCE DE LECTURE utilisée."""
+    for item in valides or []:
+        if isinstance(item, dict):
+            item.setdefault("origine_lecture", origine)
+    return list(valides or [])
+
+
+def _completude_lecture(valides: list, recensement: list,
+                        attendues=None) -> tuple:
+    """P2-3 : le résultat couvre-t-il TOUT ce qu'on attend ?
+
+    `attendues` = plaques attendues pour les journées relues (véhicules suivis).
+    Sans référence connue (`attendues` vide), la complétude ne peut pas être
+    prouvée : la lecture est acceptée seulement si elle n'est pas vide, et le
+    mode est consigné (« sans_reference ») pour l'audit.
+    """
+    couvertes = {_plaque_cle(v.get("plaque")) for v in (valides or [])
+                 if isinstance(v, dict)}
+    couvertes |= {_plaque_cle(x) for x in (recensement or [])}
+    couvertes.discard("")
+    attendues_cles = {_plaque_cle(x) for x in (attendues or [])}
+    attendues_cles.discard("")
+    if not attendues_cles:
+        return bool(valides), {"mode": "sans_reference",
+                               "couvertes": len(couvertes), "attendues": 0,
+                               "manquantes": []}
+    manquantes = sorted(attendues_cles - couvertes)
+    return (bool(valides) and not manquantes,
+            {"mode": "reference", "couvertes": len(couvertes),
+             "attendues": len(attendues_cles), "manquantes": manquantes[:20]})
+
+
+def _plaques_attendues(jours: list | None) -> list:
+    """P2-3 — plaques SUIVIES ces journées-là : référence de complétude du repli."""
+    if not jours:
+        return []
+    try:
+        from .database import SessionLocal
+        from .models import SuiviJournalier, Vehicule
+        db = SessionLocal()
+        try:
+            lignes = db.execute(
+                select(Vehicule.plaque)
+                .join(SuiviJournalier, SuiviJournalier.vehicule_id == Vehicule.id)
+                .where(SuiviJournalier.date_jour.in_(list(jours)))
+                .distinct()).all()
+            return [l[0] for l in lignes if l[0]]
+        finally:
+            db.close()
+    except Exception:
+        log.exception("Référentiel de complétude indisponible — contrôle ignoré")
+        return []
+
+
+def _tracer_repli_n2(source: str, jours: list | None) -> None:
+    """P2-1 — l'échec de l'API et l'usage du repli sont CONSIGNÉS en base."""
+    etat = dict(DERNIER_ETAT_N2 or {})
+    if not etat.get("echec") or etat.get("origine") != ORIGINE_ECRAN:
+        return
+    try:
+        from .database import SessionLocal
+        from .models import AuditLog
+        db = SessionLocal()
+        try:
+            db.add(AuditLog(username="collecte-n2", action="lecture.repli_ecran",
+                            entite="source", entite_id=source,
+                            details={"echec_api": etat.get("echec"),
+                                     "origine_utilisee": etat.get("origine"),
+                                     "complet": etat.get("complet"),
+                                     "detail": etat.get("detail"),
+                                     "jours": [str(j) for j in (jours or [])]}))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        log.exception("Traçage du repli N2 en échec (collecte non bloquée)")
+
+
+def _collecter_n2_mzonex(jours: list | None = None, *,
+                         attendues=None) -> tuple:
+    """§0sexies A2 + P2 : API d'abord, ÉCRAN EN SECOURS SYSTÉMATIQUE, et le
+    secours n'est utilisé QUE S'IL EST COMPLET (jamais d'archive partielle).
+
+    1. l'échec de l'API est enregistré (journal + `DERNIER_ETAT_N2`) ;
+    2. le lecteur d'écran est TOUJOURS sollicité après un échec (désactivable
+       par `MZONEX_REPLI_ECRAN=0` pour un diagnostic) ;
+    3. la complétude du repli est vérifiée ;
+    4. le repli n'est utilisé que s'il est complet ;
+    5. sinon : listes vides (le cycle n'écrit rien — aucune archive partielle) ;
+    6. chaque ligne porte son origine de lecture.
+
+    M1 — le bilan de la source en cours (origine RÉELLE de lecture, volume
+    lu à l'écran) est celui du CONTEXTE D'APPEL (`_BILAN_SOURCE`) : aucun
+    argument nouveau, donc aucune signature d'appelant cassée.
+    """
+    etat = {"echec": None, "origine": None, "complet": None, "detail": {}}
+    bilan = _BILAN_SOURCE.get()   # M1 — le bilan de CET appel, jamais d'un autre
+    repli_autorise = os.getenv("MZONEX_REPLI_ECRAN", "1") == "1"
     if _mzonex_api_active():
         try:
             c = MZoneXTrajetsApiCollector()
-            return c.collecter_valides(jours), list(c.recensement or [])
-        except Exception:
-            log.exception("MZoneX API (Trajets) en échec — REPLI lecteur "
-                          "d'écran (§0sexies A2) pour ce cycle (jour courant)")
+            valides = list(c.collecter_valides(jours) or [])
+            rec = list(c.recensement or [])
+            complet, detail = _completude_lecture(valides, rec, attendues)
+            if valides and complet:
+                etat.update(origine=ORIGINE_API, complet=True, detail=detail)
+                if bilan is not None:      # M1 — origine RÉELLE de lecture
+                    bilan["origine"] = ORIGINE_API
+                DERNIER_ETAT_N2.clear(); DERNIER_ETAT_N2.update(etat)
+                return _identifier_source(valides, ORIGINE_API), rec
+            etat["echec"] = ("api_incomplete" if valides else "api_sans_ligne")
+            etat["detail"] = detail
+            log.warning("MZoneX API (Trajets) %s — repli écran (A2/P2) : %s",
+                        etat["echec"], detail)
+        except Exception as exc:                              # P2-1
+            etat["echec"] = f"api_{type(exc).__name__}"
+            log.exception("MZoneX API (Trajets) en échec — repli écran (A2/P2)")
+    else:
+        etat["echec"] = "api_desactivee"
+    # P2-2 : repli écran (systématique par défaut — A2 « écran en secours »)
+    if not repli_autorise and etat["echec"] == "api_desactivee":
+        log.info("MZoneX : API désactivée et repli écran refusé "
+                 "(MZONEX_REPLI_ECRAN=0) — aucun relevé pour ce cycle")
+        etat.update(origine=None, complet=False)
+        DERNIER_ETAT_N2.clear(); DERNIER_ETAT_N2.update(etat)
+        return [], []
+    if not repli_autorise:
+        log.warning("MZoneX API en échec et repli écran DÉSACTIVÉ "
+                    "(MZONEX_REPLI_ECRAN=0) — aucun relevé pour ce cycle")
+        etat.update(origine=None, complet=False)
+        DERNIER_ETAT_N2.clear(); DERNIER_ETAT_N2.update(etat)
+        return [], []
     c = MZoneXTrajetsCollector()
-    return c.collecter_valides(), list(getattr(c, "recensement", []) or [])
+    # M1 — TEMPS DE LECTURE ÉCRAN (Playwright) mesuré MÊME EN CAS D'EXCEPTION :
+    # c'est le poste de temps qui n'apparaissait dans aucune métrique.
+    _t_ecran = time.monotonic()
+    try:
+        valides = list(c.collecter_valides() or [])
+    finally:
+        mesurer_depuis("ecran", _t_ecran)
+    rec = list(getattr(c, "recensement", []) or [])
+    if bilan is not None:                      # M1 — origine RÉELLE (écran)
+        bilan["origine"] = ORIGINE_ECRAN
+        bilan["nb_ecran_vehicules"] = int(
+            getattr(c, "nb_vehicules_lus", 0) or 0)
+    complet, detail = _completude_lecture(valides, rec, attendues)   # P2-3
+    etat.update(origine=ORIGINE_ECRAN, complet=bool(complet), detail=detail)
+    if not complet:                                                 # P2-5
+        log.warning("Repli ÉCRAN MZoneX INCOMPLET → relevé REJETÉ en bloc "
+                    "(aucune archive partielle) : %s", detail)
+        DERNIER_ETAT_N2.clear(); DERNIER_ETAT_N2.update(etat)
+        return [], []
+    log.info("Repli ÉCRAN MZoneX utilisé (API %s) : %d ligne(s) — %s",
+             etat["echec"], len(valides), detail)
+    DERNIER_ETAT_N2.clear(); DERNIER_ETAT_N2.update(etat)
+    return _identifier_source(valides, ORIGINE_ECRAN), rec      # P2-6
 
 
 class CamtrackProApiCollector(CollectorBase):
@@ -1658,25 +3207,50 @@ def _collecter_camtrackpro_n1() -> int:
     Un échec reporte au cycle suivant (comportement antérieur : aucun N1)."""
     try:
         return CamtrackProApiCollector().run()
-    except Exception:
+    except Exception as e:
+        _etat_collecte_erreur("CAMTRACKPRO", e)
         log.exception("CamtrackPro API (positions) en échec — cycle reporté "
                       "(§5, aucun flux écran de secours)")
-        return 0
+        raise
 
 
 def _collecter_n2_camtrackpro(jours: list | None = None) -> tuple:
-    """§0sexies A2/A4 : Niveau 2 CamtrackPro — API d'abord, écran en secours.
-    §0nonies decies M1 : relit `jours` via l'API (repli écran = jour courant)."""
+    """§0sexies A2/A4 : Niveau 2 CamtrackPro — API d'abord, repli écran si demandé.
+
+    M1 — le bilan de CET appel (origine RÉELLE de lecture : API Wialon ou
+    écran) vient du CONTEXTE (`_BILAN_SOURCE`) ; l'information existe déjà
+    ligne à ligne (`origine_lecture`, §0sexies P2-6) et n'est pas recalculée.
+    Aucun argument ajouté : les signatures d'appel restent celles d'avant.
+    """
+    bilan = _BILAN_SOURCE.get()   # M1 — le bilan de CET appel
     if jeton_configure():
         try:
             c = CamtrackProTrajetsApiCollector()
-            return c.collecter_valides(jours), list(c.recensement or [])
+            try:
+                valides = c.collecter_valides(jours)
+            except TypeError:
+                valides = c.collecter_valides()
+            if bilan is not None:              # M1 — origine RÉELLE (API)
+                bilan["origine"] = ORIGINE_API
+            return valides, list(c.recensement or [])
         except Exception:
-            log.exception("CamtrackPro API (rapport trajets) en échec — "
-                          "REPLI lecteur d'écran (§0sexies A2) pour ce cycle "
-                          "(jour courant)")
-    c = CamtrackProTrajetsCollector()
-    return c.collecter_valides(), list(getattr(c, "recensement", []) or [])
+            log.exception("CamtrackPro API (rapport trajets) en échec")
+            if os.getenv("CAMTRACKPRO_REPLI_ECRAN", "1") != "1":
+                return [], []
+    if os.getenv("CAMTRACKPRO_REPLI_ECRAN", "1") == "1":
+        c = CamtrackProTrajetsCollector()
+        # M1 — TEMPS DE LECTURE ÉCRAN mesuré MÊME EN CAS D'EXCEPTION.
+        _t_ecran = time.monotonic()
+        try:
+            valides = c.collecter_valides()
+        finally:
+            mesurer_depuis("ecran", _t_ecran)
+        if bilan is not None:                  # M1 — origine RÉELLE (écran)
+            bilan["origine"] = ORIGINE_ECRAN
+            bilan["nb_ecran_vehicules"] = int(
+                getattr(c, "nb_vehicules_lus", 0) or 0)
+        return valides, list(getattr(c, "recensement", []) or [])
+    return [], []
 
 
 # §0nonies decies M1 (arbitrage LSS du 29/08/2026) — fenêtre de RELECTURE des
@@ -1723,6 +3297,73 @@ VALIDATEURS_TRAJETS = {
 
 
 def synchroniser_trajets_valides(source: str | None = None) -> dict:
+    """Passe Niveau 2 : sous LE verrou « N2_<source> », avec SON budget, SES
+    métriques et SON point d'arrêt.
+
+    v1.54 — comme la passe N1, la passe N2 peut être ANNULÉE proprement (par la
+    surveillance, au-delà de sa limite) : elle s'arrête avant le travail suivant
+    (appel réseau ou écriture) et rend ELLE-MÊME son verrou.
+    """
+    source_nom = source or "MIXTE"
+    ressource = f"N2_{source_nom}"
+    possession_n2 = _acquerir_verrou_n2(ressource)
+    if possession_n2 is None:
+        log.warning("Synchronisation Niveau 2 ignorée : le verrou « N2_%s » est "
+                    "détenu par « %s » — aucune écriture de ma part",
+                    source_nom, verrou_de(ressource).proprietaire)
+        return {"occupee": True}
+    passe = PasseCourante(source=ressource, budget_s=LOCK_N2_TIMEOUT_S,
+                          debut_le=now_local().isoformat())
+    enregistrer_passe(ressource, passe)
+    # R15 — un cycle N2 a un DÉBUT visible (`dernier_debut` restait null : la
+    # passe N2 n'appelait jamais `_etat_collecte_debut`).
+    _etat_collecte_debut(ressource)
+    erreurs_avant = _sources_en_erreur()
+    try:
+        with activer_passe(passe):
+            stats = _synchroniser_trajets_valides(source)
+        # R15 — la RÉUSSITE efface l'erreur de cette source (une erreur N2
+        # restait affichée indéfiniment après des passes réussies)… SAUF si une
+        # source a échoué PENDANT cette passe : l'échec doit rester VISIBLE.
+        nouvelles = _sources_en_erreur() - erreurs_avant
+        passe.metriques.phase = passe.etape_courante
+        if nouvelles:
+            passe.metriques.nb_lignes_ecrites = int(
+                stats.get("nb_lignes_ecrites") or 0)
+            _finaliser_passe(passe, "ECHEC")
+            log.warning("Passes N2 (%s) : échec partiel — source(s) en erreur : "
+                        "%s (l'erreur reste publiée)", source_nom,
+                        ", ".join(sorted(nouvelles)))
+        else:
+            _etat_collecte_fin(ressource, int(stats.get("nb_lignes_ecrites") or 0))
+            _finaliser_passe(passe, "TERMINE")
+        return stats
+    except BudgetDepasse as exc:
+        _finaliser_passe(passe, "BUDGET_DEPASSE", exc)
+        log.warning("Synchronisation Niveau 2 (%s) arrêtée proprement : %s "
+                    "(phase « %s », motif « %s »)", source_nom, exc, exc.etape,
+                    exc.raison_annulation)
+        # M1 — l'échéance n'autorise pas le silence : toute source ATTENDUE et
+        # non lancée est publiée, avec la PHASE et le MOTIF RÉELS de l'échéance
+        # (repris de l'exception : rien n'est inventé).
+        _attendues = (SOURCES_NIVEAU2_MIXTE if source_nom == "MIXTE"
+                      else [source_nom])
+        for _nom in [n for n in _attendues if n not in passe.sources_lancees]:
+            _tracer_non_demarree(f"N2_{_nom}", "echeance_atteinte_ailleurs",
+                                 phase=exc.etape,
+                                 motif=exc.raison_annulation,
+                                 passe_nom=passe.source)
+        return {"budget_depasse": True, "etape": exc.etape,
+                "raison_annulation": exc.raison_annulation}
+    except Exception as exc:
+        _finaliser_passe(passe, "ECHEC", exc)
+        raise
+    finally:
+        retirer_passe(ressource, passe)
+        _liberer_verrou_n2(possession_n2)
+
+
+def _synchroniser_trajets_valides(source: str | None = None) -> dict:
     """Addendum v1.4 §2.4 — Collecte l'onglet Trajets / rapport trajets de la
     plateforme `source` puis réconcilie (remplacement PROVISOIRE → VALIDÉ,
     recalcul TCC/TCJ/TTJ, propagation §9, audits §11).
@@ -1739,15 +3380,39 @@ def synchroniser_trajets_valides(source: str | None = None) -> dict:
     # portail est rattrapé SEUL (upsert idempotent, jamais de suppression).
     jours = _jours_a_relire(now_local())
     recensements: dict = {}              # §0quinquies D4 — listes portails
+    # M1 — contexte de trace de CETTE passe : variables LOCALES à cet appel de
+    # fonction, donc à CE fil. Aucun état partagé, aucun attribut d'instance
+    # (la seule liste modifiée est `passe.sources_lancees`, qui appartient à
+    # cette passe et n'est lue que par les traces).
+    _p = passe_courante()
+    _passe_nom = _p.source if _p is not None else f"N2_{source}"
+    _lancees: list[str] = []
     for nom in sources:
         classe = VALIDATEURS_TRAJETS.get(nom)
         if classe is None:
             log.info("Pas de validateur Niveau 2 pour %s — sync ignorée", nom)
             continue
+        _bilan_source: dict = {}          # M1 — NEUF à chaque source
+        # M1 — bilan publié par CONTEXTE : aucun argument ajouté aux
+        # collecteurs, les signatures d'appel restent inchangées.
+        _jeton_bilan = _BILAN_SOURCE.set(_bilan_source)
         try:
+            # M1 — PREMIÈRE instruction du bloc : la durée de lecture
+            # existe donc sur TOUS les chemins d'exception (aucune supposition).
+            _t_lecture = time.monotonic()
+            verifier_etape("attente_http")   # R16 — AVANT l'appel réseau
+            # M1 — la source est LANCÉE : elle le dit AVANT tout appel réseau.
+            # Si `verifier_etape` vient de lever, on n'arrive PAS ici : une
+            # source interrompue avant son appel n'est jamais dite « lancée ».
+            if _p is not None:
+                _tracer_lancement(nom, _p, jours=jours)
+                _lancees.append(nom)
             if nom == "MZONEX":
-                # §0sexies A2 — API MZoneX en principal, écran en secours
-                bruts, rec = _collecter_n2_mzonex(jours)
+                # §0sexies A2 + P2 — API MZoneX en principal, écran en secours
+                # SYSTÉMATIQUE, utilisé seulement s'il est COMPLET.
+                bruts, rec = _collecter_n2_mzonex(
+                    jours, attendues=_plaques_attendues(jours))
+                _tracer_repli_n2(nom, jours)
                 recensements[nom] = rec
             elif nom == "CAMTRACKPRO":
                 # §0sexies A2/A4 — API Wialon en principal, écran en secours
@@ -1758,19 +3423,95 @@ def synchroniser_trajets_valides(source: str | None = None) -> dict:
                 bruts = collecteur.collecter_valides()
                 recensements[nom] = list(getattr(collecteur, "recensement", [])
                                          or [])
+            _duree_lecture = round(time.monotonic() - _t_lecture, 3)     # M1
+            # R16 — APRÈS l'appel réseau : si l'échéance a été franchie pendant
+            # la lecture, on n'enchaîne PAS sur la réconciliation.
+            verifier_etape("attente_http")
             items = normaliser_valides(bruts)
-        except Exception:
+        except BudgetDepasse:
+            raise                          # v1.54 — signal d'ARRÊT : jamais absorbé
+        except Exception as exc:
+            # v1.54 — l'échec d'une source N2 est PUBLIÉ (classe fine) au lieu
+            # d'être seulement journalisé : un « database is locked » pendant N2
+            # devient visible dans /api/sante (attente_sqlite), jamais muet.
+            _etat_collecte_erreur(f"N2_{nom}", exc)
             log.exception("Échec collecte Niveau 2 (%s)", nom)
+            # M1 — échec de LECTURE de CETTE source : AUCUN compteur publié
+            # (rien n'a été réconcilié, donc rien ne serait attribuable).
+            _tracer_source_resultat(
+                nom, passe_nom=_passe_nom, jours=jours, stats=None,
+                origine=_bilan_source.get("origine"),
+                duree_lecture_s=round(time.monotonic() - _t_lecture, 3),
+                issue="ECHEC", erreur=texte_trace_sur(exc, 180),
+                sources_passe=sources, confirme=False)
             continue
+        finally:
+            _BILAN_SOURCE.reset(_jeton_bilan)   # M1 — contexte rendu, aucune fuite
         db = SessionLocal()
         try:
-            stats = reconcilier_trajets_valides(
-                db, items, username=f"collecteur-{nom.lower()}")
+            # v1.54 — l'attente éventuelle du verrou d'écriture de SQLite est
+            # mesurée AVANT d'écrire (comme pour la collecte N1) : elle est
+            # publiée à part du temps passé chez le portail.
+            _attente_n2 = CollectorBase._sonder_attente_sqlite()
+            if _attente_n2 > SQLITE_COMMIT_BASE_S:
+                _p = passe_courante()
+                if _p is not None:
+                    _p.metriques.ajouter("attente_sqlite_s",
+                                         _attente_n2 - SQLITE_COMMIT_BASE_S)
+            verifier_etape("ecriture")     # R16 — AVANT l'unité d'écriture
+            # M1 — durée LOCALE de l'écriture (mesure seule) ; `chrono` reste la
+            # mesure publiée dans `ecriture_s`, inchangé.
+            _t_ecriture = time.monotonic()
+            with chrono("ecriture"):
+                stats = reconcilier_trajets_valides(
+                    db, items, username=f"collecteur-{nom.lower()}")
+            _duree_ecriture = round(time.monotonic() - _t_ecriture, 3)      # M1
+            verifier_etape("ecriture")     # R16 — APRÈS l'unité d'écriture
+            # M1 — RÉSULTAT CONFIRMÉ : ces compteurs ne sont lus qu'APRÈS le
+            # retour NORMAL de `reconcilier_trajets_valides`, donc après ses
+            # commits internes. AUCUN motif de rejet n'est publié par M1.
+            _tracer_source_resultat(
+                nom, passe_nom=_passe_nom, jours=jours, stats=stats,
+                origine=_bilan_source.get("origine"),
+                duree_lecture_s=_duree_lecture,
+                duree_ecriture_s=_duree_ecriture, issue="TERMINE",
+                sources_passe=sources, confirme=True)
+        except BudgetDepasse:
+            raise                          # échéance : la PASSE s'arrête ici
+        except Exception as exc:
+            # v1.54 — un « database is locked » (ou toute autre panne) sur la
+            # réconciliation d'UNE source ne doit pas emporter les autres : il
+            # est PUBLIÉ (classe fine, visible dans /api/sante) et la passe
+            # continue — aucune écriture ne reste « non traitée ».
+            _etat_collecte_erreur(f"N2_{nom}", exc)
+            log.exception("Échec réconciliation Niveau 2 (%s) — source suivante",
+                          nom)
+            # M1 — le tour est ROULÉ BACK (ou interrompu) : AUCUN compteur n'est
+            # publié, donc aucun rejet ne peut être compté comme validé. C'est
+            # exactement ce que verrouille le test T-M1-13.
+            _tracer_source_resultat(
+                nom, passe_nom=_passe_nom, jours=jours, stats=None,
+                origine=_bilan_source.get("origine"),
+                duree_lecture_s=_duree_lecture, issue="ECHEC",
+                erreur=texte_trace_sur(exc, 180),
+                sources_passe=sources, confirme=False)
+            continue
         finally:
             db.close()
         for cle in totaux:
             totaux[cle] += int(stats.get(cle, 0) or 0)
         log.info("Sync Niveau 2 (%s) : %s", nom, stats)
+    # M1 — SOURCES ATTENDUES JAMAIS LANCÉES (fin NORMALE de la boucle) : la
+    # source ne prétend rien produire, elle DIT qu'elle n'a pas démarré, avec la
+    # raison RÉELLE (« aucun validateur » si la table n'en déclare pas, sinon
+    # « non atteinte »). Aucune valeur inventée, aucun compteur publié.
+    if _p is not None:
+        for _nom in [n for n in sources if n not in _lancees]:
+            _tracer_non_demarree(
+                f"N2_{_nom}",
+                "aucun_validateur" if _nom not in VALIDATEURS_TRAJETS
+                else "non_atteinte",
+                jours=jours, passe_nom=_passe_nom)
     if source == "MIXTE":
         log.info("Sync Niveau 2 (MIXTE) — total : %s", totaux)
     # §0quinquies decies I1/I5 (25/08/2026) — collecte Ym@ne adossée au cycle
@@ -1905,12 +3646,314 @@ def synchroniser_trajets_valides(source: str | None = None) -> dict:
     return totaux
 
 
+# ═══════════ Correctif v1.46 — RELECTURE N1 (Événements MZoneX) ═══════════
+# Constats du 04/09/2026 : (a) le plafond de pagination tronquait silencieusement
+# des fenêtres larges ; (b) toute panne de collecte > 3 h était PERDUE à jamais
+# (fenêtre incrémentale FENETRE_MAX_S) ; (c) la relecture M1 ne couvre que les
+# TRAJETS (N2), jamais les ÉVÉNEMENTS (N1). Or le fil « Events » de l'API OData
+# est rejouable à la demande, et l'anti-rejeu de CollectorBase.inserer rend le
+# rejeu IDOMPOTENT (zéro doublon). On rejoue donc les J derniers jours en
+# tranches horaires (le découpage v1.46 d'evenements() garantit < 9 000/tranche).
+RELECTURE_N1_ACTIVE = os.getenv("RELECTURE_N1_ACTIVE", "1") == "1"
+RELECTURE_N1_JOURS = int(os.getenv("RELECTURE_N1_JOURS", "7"))
+RELECTURE_N1_PERIODE_S = int(os.getenv("RELECTURE_N1_PERIODE_S", "3600"))
+_relecture_n1_memo: dict = {"mono": 0.0}
+
+
+def _fenetres_manquantes_mzonex(db, jours: int, maintenant: datetime) -> list[tuple]:
+    """Détecte les TROUS de la base MZoneX : fenêtres locales [debut, fin]
+    (bornées 04h00 → 23h30, hors nuit — le serveur est éteint le soir, §8)
+    sans aucun événement pendant > FENETRE_MAX_S. Ciblé : on ne relit
+    QUE ce qui manque, jamais des journées complètes déjà en base (leçon du
+    04/09 : la relecture intégrale de 8 jours ~200 000 points sature le GIL
+    et fige le serveur). Une journée ENTIÈREMENT vide (ex. 30/08/2026) donne
+    une seule fenêtre couvrant le jour → rattrapée elle aussi."""
+    from .api_mzonex import FENETRE_MAX_S
+    fenetres: list[tuple[datetime, datetime]] = []
+    for k in range(jours, -1, -1):
+        jour = maintenant.date() - timedelta(days=k)
+        debut_j = max(datetime.combine(jour, datetime.min.time()).replace(hour=4),
+                      datetime.combine(jour, datetime.min.time()))
+        fin_j = min(datetime.combine(jour, datetime.min.time()).replace(hour=23, minute=30),
+                    maintenant)
+        if fin_j <= debut_j:
+            continue
+        hords = db.scalars(select(EvenementGPS.horodatage).where(
+            EvenementGPS.source == SourceEvenement.MZONEX,
+            EvenementGPS.horodatage >= debut_j,
+            EvenementGPS.horodatage < fin_j).order_by(
+                EvenementGPS.horodatage)).all()
+        prev = debut_j
+        for h in hords:
+            if (h - prev).total_seconds() > FENETRE_MAX_S:
+                fenetres.append((prev, h))
+            prev = max(prev, h)
+        # trou de queue : jour passé clos à 23h30 → la fenêtre 23h30→minuit
+        # n'est pas chassée ; jour courant → rattrape jusqu'à maintenant
+        if (fin_j - prev).total_seconds() > FENETRE_MAX_S:
+            fin_t = fin_j if k == 0 else min(fin_j, prev + timedelta(days=1))
+            fenetres.append((prev, fin_t))
+    return fenetres
+
+
+def laisser_passer_temps_reel(limite_s: float | None = None) -> float:
+    """R11 — la relecture HISTORIQUE attend que le temps réel respire.
+
+    Elle a son propre verrou (elle ne bloque donc jamais MZONEX/CAMTRACKPRO),
+    mais elle peut encore les gêner en monopolisant la base. Entre deux unités,
+    elle cède la place : tant qu'une passe temps réel est en cours, elle attend
+    — borné par `RELECTURE_N1_ATTENTE_TEMPS_REEL_S` (défaut 5 s), pour ne jamais
+    s'arrêter indéfiniment. Renvoie le temps réellement attendu.
+    """
+    limite = float(limite_s if limite_s is not None
+                   else os.getenv("RELECTURE_N1_ATTENTE_TEMPS_REEL_S", "5"))
+    t0 = time.monotonic()
+    while (verrou_de("MZONEX").occupe or verrou_de("CAMTRACKPRO").occupe):
+        if time.monotonic() - t0 >= limite:
+            log.info("Relecture N1 : temps réel toujours actif après %.1fs "
+                     "d'attente — reprise du rattrapage (verrou dédié, aucune "
+                     "gêne de blocage)", limite)
+            break
+        time.sleep(0.2)
+    return round(time.monotonic() - t0, 3)
+
+
+def relecture_n1_mzonex(jours: int | None = None) -> int:
+    """Rattrape les TROUS de la base en rejouant les Événements MZoneX des
+    fenêtres manquantes uniquement (J-7 → J, découpage horaire v1.46) et les
+    insère par le MÊME pipeline. Idempotent (anti-rejeu : zéro doublon).
+    Retourne le nombre de points insérés. Jamais d'exception propagée (§10)."""
+    if not RELECTURE_N1_ACTIVE or not _mzonex_api_active():
+        return 0
+    jours = RELECTURE_N1_JOURS if jours is None else max(0, jours)
+    maintenant = now_local()
+    db = SessionLocal()
+    try:
+        fenetres = _fenetres_manquantes_mzonex(db, jours, maintenant)
+    finally:
+        db.close()
+    if not fenetres:
+        return 0
+    coll = MZoneXApiCollector()
+    total = 0
+    # v1.50 — BUDGET PAR CYCLE : une fenêtre d'arrêt peut couvrir 20 h et
+    # des dizaines de milliers d'événements. Sans plafond, la relecture
+    # verrouillait la base pendant ~44 s (mesuré : 10 000 points = 11 s), bien
+    # au-delà du busy_timeout de 30 s — d'où les « database is locked » en
+    # cascade du 18/09. La collecte reste REPRENABLE : les fenêtres sont
+    # recalculées à chaque cycle à partir de ce qui manque réellement en base,
+    # donc les points non traités le sont au cycle suivant (idempotent).
+    tracees: list[dict] = []           # v1.54 — périodes réellement relues
+    budget = max(0, RELECTURE_N1_MAX_POINTS)
+    # R10 (21/09/2026) — PROGRESSION MÉMORISÉE : où en est la relecture ?
+    # (journée, page, véhicule, dernier identifiant traité). Publiée par
+    # /api/sante, elle permet de reprendre sans rejouer ce qui est fait.
+    enregistrer_progression("MZONEX_RELECTURE",
+                            journee=fenetres[0][0].date().isoformat(), page=0)
+    pages_relues = 0
+    # Traitement par petits lots de 2 fenêtres max pour garantir une exécution rapide (< 5s)
+    fenetres_a_traiter = fenetres[:2]
+    try:
+        for debut_local, fin_local in fenetres_a_traiter:
+            if total >= budget:
+                log.info("Relecture N1 MZoneX : budget de %d point(s) atteint "
+                         "— la suite au prochain cycle", budget)
+                break
+            debut_utc = coll.api._utc_naive(debut_local)
+            fin_utc = coll.api._utc_naive(fin_local)
+            checkpoint_id = _checkpoint_ouvre("MZONEX_N1_RELECTURE",
+                                              debut_utc, fin_utc)
+            try:
+                verifier_etape("attente_http")      # R16 — avant l'appel réseau
+                brut = coll.api.evenements(debut_utc, fin_utc)
+                verifier_etape("attente_http")      # R16 — après l'appel réseau
+            except BudgetDepasse:
+                raise                               # R4 — signal d'ARRÊT
+            except Exception as exc:
+                _checkpoint_ferme(checkpoint_id, "ECHEC", str(exc)[:500])
+                _audit_collecte("collecte.relecture_n1_echec", {
+                    "source": "MZONEX", "niveau": "N1_RELECTURE_TROUS",
+                    "periode_locale": [debut_local.isoformat(),
+                                       fin_local.isoformat()],
+                    "jours": jours, "erreur": f"{type(exc).__name__}: {exc}"[:300],
+                    "issue": "ECHEC", "donnees_ingerees": 0})
+                raise
+            points = coll.normaliser(brut)
+            restant = max(0, budget - total)
+            if len(points) > restant:
+                # ordre chronologique garanti (CollectorBase.normaliser trie)
+                log.warning("Relecture N1 %s → %s : %d événement(s) lus, "
+                            "budget de %d point(s) — les %d restants sont "
+                            "laissés au prochain cycle (la fenêtre sera "
+                            "recalculée depuis la base)",
+                            debut_local.strftime("%m-%d %H:%M"),
+                            fin_local.strftime("%H:%M"), len(points), restant,
+                            len(points) - restant)
+                points = points[:restant]
+            n = 0
+            if points:
+                n = coll.inserer(points, historique=True)
+                total += n
+            _checkpoint_ferme(checkpoint_id, "TERMINE")
+            pages_relues += 1
+            # R10 — la progression avance APRÈS chaque fenêtre traitée, avec le
+            # dernier identifiant vu (reprise + anti-rejeu).
+            enregistrer_progression(
+                "MZONEX_RELECTURE", journee=debut_local.date().isoformat(),
+                page=pages_relues,
+                dernier_id=(brut[-1].get("id") if brut else None),
+                unite_traitee=True)
+            tracees.append({"debut": debut_local.isoformat(),
+                            "fin": fin_local.isoformat(),
+                            "lus": len(brut), "points": n})
+            log.info("Relecture N1 MZoneX %s → %s : %d événement(s) lu(s), "
+                     "%d point(s) inséré(s)", debut_local.strftime("%m-%d %H:%M"),
+                     fin_local.strftime("%H:%M"), len(brut), n)
+            # R11 — PRIORITÉ INFÉRIEURE : entre deux fenêtres, la relecture
+            # laisse passer le temps réel (passe MZONEX/CAMTRACKPRO en cours).
+            laisser_passer_temps_reel()
+    except BudgetDepasse:
+        raise                                     # R4 — signal d'ARRÊT
+    except Exception:
+        log.exception("Relecture N1 MZoneX en échec (retraitée au prochain "
+                      "passage)")
+    if total:
+        # Règle 8 — le rattrapage (données arrivées tardivement) est AUDITÉ avec
+        # sa source et les PÉRIODES réellement relues.
+        _audit_collecte("collecte.relecture_n1", {
+            "source": "MZONEX", "niveau": "N1_RELECTURE_TROUS",
+            "jours": jours, "points_inseres": total,
+            "fenetres_relues": tracees[:20],
+            "fenetres_total": len(tracees), "issue": "RATTRAPAGE",
+            "donnees_ingerees": total})
+    return total
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# v1.54 — WORKER DE RELECTURE HISTORIQUE (priorité inférieure, verrou séparé)
+# ══════════════════════════════════════════════════════════════════════════
+_RELECTURE_WORKER = {"demarre": False, "mono": 0.0}
+_SURVEILLANCE = {"demarre": False}
+
+
+def relecture_due(maintenant_mono: float | None = None) -> bool:
+    """La relecture est-elle due ? (au démarrage, puis toutes les
+    RELECTURE_N1_PERIODE_S). Pur calcul — testable sans réseau."""
+    m = time.monotonic() if maintenant_mono is None else maintenant_mono
+    return (_RELECTURE_WORKER["mono"] == 0.0
+            or (m - _RELECTURE_WORKER["mono"]) >= RELECTURE_N1_PERIODE_S)
+
+
+def relire_si_due() -> int:
+    """Exécute UNE relecture si elle est due, sous son propre verrou. Renvoie
+    le nombre de points rattrapés (0 si rien à faire ou déjà en cours).
+
+    C'est le point d'entrée du worker : il ne touche JAMAIS aux verrous du
+    temps réel (MZONEX / CAMTRACKPRO)."""
+    if not relecture_due():
+        return 0
+    _RELECTURE_WORKER["mono"] = time.monotonic()
+    n = _collecte_protegee("MZONEX_RELECTURE", relecture_n1_mzonex,
+                           timeout_s=RELECTURE_N1_TIMEOUT_S)
+    if n:
+        log.info("Relecture N1 (Événements MZoneX, %d jours) : %d point(s) "
+                 "rattrapé(s) [worker dédié]", RELECTURE_N1_JOURS, n)
+    return n
+
+
+def worker_relecture_n1(arret: threading.Event | None = None,
+                        sommeil_s: float | None = None) -> None:
+    """Boucle du worker de relecture (priorité INFÉRIEURE au temps réel).
+
+    Un seul worker à la fois (`_RELECTURE_WORKER["demarre"]`) ; il ne démarre
+    jamais une relecture si la précédente tourne encore (son verrou le dit)."""
+    pause = float(sommeil_s if sommeil_s is not None
+                  else os.getenv("RELECTURE_N1_SOMMEIL_S", "20"))
+    log.info("Worker de relecture N1 démarré (période %ss, sommeil %ss, verrou "
+             "dédié « MZONEX_RELECTURE ») — priorité inférieure au temps réel",
+             RELECTURE_N1_PERIODE_S, pause)
+    while True:
+        if arret is not None and arret.is_set():
+            return
+        try:
+            relire_si_due()
+        except Exception:
+            log.exception("Worker de relecture N1 — échec (retraité au cycle "
+                          "suivant)")
+        time.sleep(max(1.0, pause))
+
+
+def demarrer_worker_relecture() -> bool:
+    """Démarre le worker UNE SEULE FOIS. Renvoie True s'il vient d'être lancé."""
+    if _RELECTURE_WORKER["demarre"]:
+        return False
+    _RELECTURE_WORKER["demarre"] = True
+    threading.Thread(target=worker_relecture_n1, name="lss-relecture-n1",
+                     daemon=True).start()
+    return True
+
+
+def surveiller_passes(origine: str = "surveillance") -> list:
+    """R4/R5 — ANNULATION COOPÉRATIVE des passes au-delà de leur limite.
+
+    Aucun verrou n'est VOLÉ : la passe périmée s'arrête à son prochain point
+    d'arrêt et libère elle-même son jeton. Renvoie les ressources annulées.
+    """
+    annulees = []
+    for _ressource, _info in passes_en_cours().items():
+        _limite = (LOCK_N2_TIMEOUT_S if _ressource.startswith("N2_")
+                   else LOCK_N1_TIMEOUT_S)
+        if _info.get("ecoule_s", 0) > _limite and not _info.get("annulee"):
+            _passe = passe_de(_ressource)
+            if _passe is not None:
+                log.warning("Passe « %s » au-delà de sa limite (%.1fs > %.1fs, "
+                            "phase « %s ») — ANNULATION COOPÉRATIVE par %s "
+                            "(arrêt au prochain point d'arrêt)",
+                            _ressource, _info.get("ecoule_s"), _limite,
+                            _info.get("phase"), origine)
+                _passe.annuler("surveillance_limite_depassee")
+                annulees.append(_ressource)
+    return annulees
+
+
+def worker_surveillance(sommeil_s: float = 5.0,
+                        arret: threading.Event | None = None) -> None:
+    """Surveillance dans SON PROPRE FIL (R11/R5).
+
+    Avant, la surveillance ne s'exécutait qu'au tour de la boucle de collecte :
+    si cette boucle était elle-même retenue dans une passe, l'annulation
+    coopérative n'arrivait JAMAIS (le dépassement restait sans effet).
+    """
+    log.info("Surveillance des passes démarrée (intervalle %.1fs)", sommeil_s)
+    while True:
+        if arret is not None and arret.is_set():
+            return
+        try:
+            surveiller_passes("worker_surveillance")
+        except Exception:
+            log.exception("Surveillance des passes en échec (reprise au tour "
+                          "suivant)")
+        time.sleep(max(0.5, sommeil_s))
+
+
+def demarrer_surveillance() -> bool:
+    """Démarre le fil de surveillance UNE SEULE FOIS."""
+    if _SURVEILLANCE["demarre"]:
+        return False
+    _SURVEILLANCE["demarre"] = True
+    threading.Thread(target=worker_surveillance,
+                     kwargs={"sommeil_s": float(os.getenv(
+                         "COLLECTE_SURVEILLANCE_PERIODE_S", "5"))},
+                     name="lss-surveillance", daemon=True).start()
+    return True
+
+
 def boucle_collecte():
     """Collecte planifiée Niveau 1 en continu (période COLLECTOR_PERIODE_S, §10).
     `COLLECTOR_SOURCE=MIXTE` → Niveau 1 MZoneX (CamtrackPro = VALIDÉ direct,
     borne §5 : pas de flux temps réel fiable côté Camtrack)."""
-    source = os.getenv("COLLECTOR_SOURCE", "SIMULATEUR").upper()
-    periode = _env_int("COLLECTOR_PERIODE_S", 420)
+    source = os.getenv("COLLECTOR_SOURCE", "MIXTE").upper()
+    periode = _env_int("COLLECTOR_PERIODE_S", 10)
     noms = SOURCES_NIVEAU1_MIXTE if source == "MIXTE" else [source]
     classes = [(nom, SOURCES.get(nom)) for nom in noms]
     classes = [(nom, c) for nom, c in classes if c is not None]
@@ -1928,6 +3971,13 @@ def boucle_collecte():
                      "— jeton API absent, §5)",
                      ", ".join(nom for nom, _ in classes))
     log.info("Boucle de collecte %s démarrée (toutes les %ds)", source, periode)
+    # QC étape 1 (21/09/2026) — la configuration de la fenêtre de rattrapage est
+    # AFFICHÉE au démarrage : profondeur (3 h) et taille de tranche (15 min) sont
+    # deux réglages distincts, contrôlables dans le journal du serveur.
+    log.info("MZoneX — profondeur de rattrapage : %d s (%dh) · tranche de payload : "
+             "%d s · %d tranche(s) pour une fenêtre pleine",
+             FENETRE_MAX_S, FENETRE_MAX_S // 3600, TRANCHE_S,
+             max(1, FENETRE_MAX_S // max(60, TRANCHE_S)))
     # §0septies B4 — géozones des deux portails (gate « en zone / hors zone »
     # de l'alerte vitesse en direct) : chargée au démarrage, auto-rechargée
     # toutes les 6 h par le cache interne — jamais d'exception ici (§10)
@@ -1938,29 +3988,52 @@ def boucle_collecte():
     except Exception:
         log.exception("Chargement initial des géozones en échec — retraité "
                       "par le cache (choix « hors zone » inscrit, loi B4)")
+    # v1.54 — le worker de relecture (priorité inférieure, verrou dédié) est
+    # démarré ICI, une seule fois : le temps réel ne l'attend jamais.
+    demarrer_worker_relecture()
+    # R5 — la SURVEILLANCE des passes a son propre fil : elle ne dépend plus du
+    # tour de boucle (une boucle retenue dans une passe n'empêche plus
+    # l'annulation coopérative).
+    demarrer_surveillance()
+    # M1 — l'ÉCRIVAIN DE TRACES a le sien (1 fil démon) : aucune trace ne prend
+    # le verrou d'écriture sur le fil de collecte. Idempotent (`_tracer` le
+    # démarre de toute façon au premier usage).
+    demarrer_worker_traces()
+
     while True:
+        # §0bis — SURVEILLANCE COOPÉRATIVE des verrous (v1.54).
+        # L'ancienne « réinitialisation forcée » VOLAIT le verrou : la passe
+        # périmée continuait d'écrire pendant qu'une autre démarrait. Ici, on
+        # ANNULE la passe qui dépasse sa limite : elle s'arrête à son prochain
+        # point d'arrêt et libère ELLE-MÊME son jeton. Aucun vol, aucune double
+        # écriture.
+        surveiller_passes("boucle_collecte")
+
         try:
             charger_zones()          # rechargement périodique (cache 6 h)
         except Exception:
             pass
         for nom, classe in classes:
-            try:
-                if nom == "MZONEX" and _mzonex_api_active():
-                    n = _collecter_mzonex_n1_avec_repli(classe)
-                else:
-                    n = classe().run()
-                log.info("Collecte %s : %d points insérés", nom, n)
-            except Exception:
-                # gestion des pannes : journalisation, pas de plantage (§10)
-                log.exception("Échec collecte %s", nom)
+            n = _collecte_protegee(
+                nom,
+                (lambda c=classe: _collecter_mzonex_n1_avec_repli(c)
+                 if nom == "MZONEX" and _mzonex_api_active()
+                 else c().run()))
+            log.info("Collecte %s : %d points insérés", nom, n)
         # §0sexies A4 (arbitrage 20/08/2026) — N1 CamtrackPro via l'API Wialon
         # à la même cadence (dernier message par unité ; échec → cycle reporté,
         # aucun flux écran fiable §5)
-        if jeton_configure():
-            n_ctp = _collecter_camtrackpro_n1()
+        if source != "CAMTRACKPRO" and jeton_configure():
+            n_ctp = _collecte_protegee("CAMTRACKPRO", _collecter_camtrackpro_n1)
             if n_ctp:
                 log.info("Collecte CAMTRACKPRO (API) : %d points insérés",
                          n_ctp)
+        # v1.54 (21/09/2026) — LA RELECTURE HISTORIQUE N'EST PLUS DANS CETTE
+        # BOUCLE. Elle vit dans un WORKER DÉDIÉ, de priorité inférieure, avec
+        # SON PROPRE VERROU (« MZONEX_RELECTURE ») : une relecture de 7 jours
+        # peut durer, elle n'empêche plus jamais le temps réel d'être collecté.
+        # (Avant : même verrou + 180 s de budget ⇒ MZONEX et CamtrackPro
+        # étaient ignorés pendant toute la relecture.)
         # §0quater R2 (arbitrage 14/08/2026) — jamais un camion en route sans
         # ligne : (ré)ouverture des lignes manquantes d'après le dernier signal
         try:
