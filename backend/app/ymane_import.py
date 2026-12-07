@@ -25,7 +25,7 @@ from datetime import date, datetime, time
 
 from sqlalchemy import func, select
 
-from .api_ymane import ApiYmane, actif
+from .api_ymane import ApiYmane, actif, instances_actives
 from .config import (IDENT_PLAQUE_RE, normaliser_libelle, now_local,
                      plaque_depuis_libelle_portail)
 from .database import SessionLocal
@@ -270,20 +270,30 @@ def cycle_ymane(db=None, api: ApiYmane | None = None) -> dict:
     ACTIF depuis la v1.36 (YMANE_ACTIVE=1 — exécution de I5 du 26/08/2026) :
     le collecteur ouvre une session applicative Ym@ne, lit la fenêtre
     **J-8→J** (amendement A-I5 du 26/08 — retard de traitement Ym@ne > 12 h)
-    et importe ALERTE/ALARME (I1/I2). `api` injectable pour les essais.
+    et importe ALERTE/ALARME (I1/I2).
+    Prend en charge simultanément Ym@ne (MZoneX) et Ym@ne Pro (CamTrackPro)
+    lorsque des identifiants distincts sont renseignés.
     """
     if not actif():
         return {"actif": False}
-    api = api or ApiYmane()
+    apis = [api] if api is not None else instances_actives()
     jour = now_local().date()
-    bruts = api.infractions_recentes(jour)   # A-I5 : fenêtre J-8→J
+    total_bruts: list[dict] = []
     filtrees, normes = 0, []
-    for b in bruts:
-        n = ApiYmane.normaliser(b)
-        if n is None:
-            filtrees += 1                             # I2 : « enregistrement »
-        else:
-            normes.append(n)
+    for client in apis:
+        try:
+            bruts = client.infractions_recentes(jour)   # A-I5 : fenêtre J-8→J
+            total_bruts.extend(bruts)
+            for b in bruts:
+                n = ApiYmane.normaliser(b)
+                if n is None:
+                    filtrees += 1                             # I2 : « enregistrement »
+                else:
+                    normes.append(n)
+        except Exception as exc:
+            log.warning("Collecte Ym@ne sur %s en erreur : %s", client.base, exc)
+            if len(apis) == 1:
+                raise
     propre = db is None
     db = db or SessionLocal()
     try:
@@ -298,7 +308,7 @@ def cycle_ymane(db=None, api: ApiYmane | None = None) -> dict:
     # `recus` = lignes BRUTES du portail (**stats en premier : sa clé `recus`
     # interne — items admis à l'import — n'écrase jamais le compte portail).
     return {"actif": True, "jour": jour.isoformat(), **stats,
-            "recus": len(bruts), "filtrees_i2": filtrees}
+            "recus": len(total_bruts), "filtrees_i2": filtrees}
 
 
 # ---------------------------------------------------------------------

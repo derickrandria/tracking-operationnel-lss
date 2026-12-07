@@ -146,6 +146,34 @@ def actif() -> bool:
     return os.getenv("YMANE_ACTIVE", "0") in ("1", "true", "oui")
 
 
+def instances_actives() -> list[ApiYmane]:
+    """Retourne la liste des instances API Ym@ne actives à interroger.
+    Supporte la double collecte lorsque Ym@ne (MZoneX) et Ym@ne Pro (CamTrackPro)
+    ont des identifiants et des URL distincts."""
+    if not actif():
+        return []
+    instances: list[ApiYmane] = []
+    # 1. Instance Standard (Ym@ne pour MZoneX)
+    url_1 = os.getenv("YMANE_URL", "https://bi.camtrack.pro").strip().rstrip("/")
+    user_1 = os.getenv("YMANE_USER") or os.getenv("MZONEX_USER") or ""
+    pass_1 = os.getenv("YMANE_PASSWORD") or os.getenv("MZONEX_PASSWORD") or ""
+    if user_1 and pass_1:
+        instances.append(ApiYmane(base_url=url_1, utilisateur=user_1, mot_de_passe=pass_1))
+
+    # 2. Instance Pro / Fleet (Ym@ne Pro pour CamTrackPro)
+    url_pro = (os.getenv("YMANE_PRO_URL") or os.getenv("YMANE_FLEET_URL") or "").strip().rstrip("/")
+    user_pro = (os.getenv("YMANE_PRO_USER") or os.getenv("YMANE_FLEET_USER") or "").strip()
+    pass_pro = os.getenv("YMANE_PRO_PASSWORD") or os.getenv("YMANE_FLEET_PASSWORD") or ""
+    if url_pro and user_pro and pass_pro:
+        if not (url_pro == url_1 and user_pro == user_1):
+            instances.append(ApiYmane(base_url=url_pro, utilisateur=user_pro, mot_de_passe=pass_pro))
+
+    # Repli par défaut si aucune variable explicite (ex: tests unitaires ou config minimale)
+    if not instances:
+        instances.append(ApiYmane())
+    return instances
+
+
 class ApiYmane:
     """Session applicative Ym@ne + lecture des infractions d'une fenêtre.
 
